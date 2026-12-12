@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+version=${VERSION:-0.1.0}
+arch=${ARCH:-$(go env GOARCH)}
+image=${IMAGE:-localhost/uds-killswitch:$version}
+
+build_image() {
+  npm --prefix ui ci --no-audit --no-fund
+  npm --prefix ui run build
+  mkdir -p dist
+  CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags '-s -w' -o dist/killswitch ./cmd/killswitch
+  docker build --platform="linux/$arch" --build-arg "VERSION=$version" --tag "$image" .
+}
+
+build_package() {
+  local output
+  output=$(pwd)/dist
+  staging_dir=$(mktemp -d)
+  trap 'rm -rf -- "$staging_dir"' EXIT
+  mkdir -p "$output"
+  cp -R charts docs README.md zarf.yaml "$staging_dir/"
+  IMAGE="$image" uds zarf tools yq -i '.image = strenv(IMAGE)' "$staging_dir/charts/killswitch/values.yaml"
+  VERSION="$version" uds zarf tools yq -i '.version = strenv(VERSION) | .appVersion = strenv(VERSION)' "$staging_dir/charts/killswitch/Chart.yaml"
+  IMAGE="$image" VERSION="$version" uds zarf tools yq -i '.metadata.version = strenv(VERSION) | .components[0].images[0].name = strenv(IMAGE)' "$staging_dir/zarf.yaml"
+  export DOCKER_HOST=${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}')}
+  uds zarf package create "$staging_dir" --architecture "$arch" --confirm --output "$output" \
+    --cache "${ZARF_CACHE:-$output/zarf-cache}"
+  rm -rf -- "$staging_dir"
+  trap - EXIT
+}
+
+request() {
+  local mode=${MODE:-} target=${TARGET:-}
+  local origin=${KILLSWITCH_URL:-} reason=${KILLSWITCH_REASON:-}
+  local desired state payload status
+  if [[ ! "$mode" =~ ^(on|off)$ || ! "$target" =~ ^[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9.-]*$ ]]; then
+    printf '%s\n' 'Set MODE=on|off and TARGET=namespace/package.' >&2
+    exit 2
+  fi
+  if [[ ! "$origin" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?$ || -z "$reason" ]]; then
+    printf '%s\n' 'Set KILLSWITCH_URL to the HTTPS admin origin and KILLSWITCH_REASON to a reason.' >&2
+    exit 2
+  fi
+  local headers=(-H "Origin: $origin" -H 'Content-Type: application/json')
+  local credentials=()
+  if [[ -n ${KILLSWITCH_TOKEN:-} && "$KILLSWITCH_TOKEN" =~ ^[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+$ ]]; then
+    credentials=(-H @-)
+  elif [[ -n ${KILLSWITCH_COOKIE_JAR:-} && -f "$KILLSWITCH_COOKIE_JAR" ]]; then
+    credentials=(--cookie "$KILLSWITCH_COOKIE_JAR")
+  else
+    printf '%s\n' 'Set KILLSWITCH_TOKEN or KILLSWITCH_COOKIE_JAR.' >&2
+    exit 2
+  fi
+  local curl_options=(--disable --silent --show-error --fail-with-body --max-time 25 --proto '=https')
+  state=$(printf 'Authorization: Bearer %s\n' "${KILLSWITCH_TOKEN:-}" |
+    curl "${curl_options[@]}" "${credentials[@]}" -- "$origin/api/packages")
+  desired=false
+  if [[ "$mode" == on ]]; then desired=true; fi
+  payload=$(jq -ce --arg ns "${target%/*}" --arg pkg "${target#*/}" --arg reason "$reason" \
+    --argjson quarantine "$desired" '
+      map(select(.namespace == $ns and .package == $pkg)) |
+      if length != 1 then error("package is absent from the admin API") else .[0] end |
+      {namespaceUID, packageUID, quarantine: $quarantine, reason: $reason}
+    ' <<< "$state")
+  status=$(printf 'Authorization: Bearer %s\n' "${KILLSWITCH_TOKEN:-}" |
+    curl "${curl_options[@]}" "${headers[@]}" "${credentials[@]}" --request PUT --data "$payload" \
+      --write-out '%{http_code}' -- "$origin/api/packages/$target")
+  if [[ "$status" != 202 ]]; then
+    printf 'Expected HTTP 202 from the admin API. Received %s\n' "$status" >&2
+    exit 1
+  fi
+  printf 'Request accepted for %s. Check the package status in the admin UI.\n' "$target"
+}
+
+demo() {
+  local context=${KUBE_CONTEXT:-k3d-uds}
+  local domain=${DEMO_DOMAIN:-uds.dev}
+  local enabled=${DEMO_ADMIN_ENABLED:-true}
+  if [[ $(kubectl config current-context) != "$context" ]]; then
+    printf 'The current Kubernetes context must be %s.\n' "$context" >&2
+    exit 1
+  fi
+  build_image
+  build_package
+  values_dir=$(mktemp -d)
+  trap 'rm -rf -- "$values_dir"' EXIT
+  local values_file="$values_dir/values.yaml"
+  jq -n --arg domain "$domain" --argjson enabled "$enabled" \
+    --argjson packages "${DEMO_ELIGIBLE_PACKAGES:-[]}" \
+    '{admin: {domain: $domain, enabled: $enabled}, eligiblePackages: $packages}' > "$values_file"
+  uds zarf package deploy "dist/zarf-package-uds-killswitch-$arch-$version.tar.zst" --confirm --values "$values_file"
+  kubectl --context "$context" -n uds-killswitch rollout status deployment/uds-killswitch --timeout=120s
+  if [[ "$enabled" == true ]]; then
+    local generation
+    generation=$(kubectl --context "$context" -n uds-killswitch get package uds-killswitch -o jsonpath='{.metadata.generation}')
+    kubectl --context "$context" -n uds-killswitch wait package/uds-killswitch \
+      --for="jsonpath={.status.observedGeneration}=$generation" --for='jsonpath={.status.phase}=Ready' --timeout=120s
+    kubectl --context "$context" -n uds-killswitch get package uds-killswitch -o json |
+      jq -er '.status.endpoints[] | "https://" + .'
+  fi
+}
+
+case ${1:-} in
+  lint)
+    unformatted=$(gofmt -l cmd internal)
+    if [[ -n "$unformatted" ]]; then printf '%s\n' "$unformatted"; exit 1; fi
+    go vet ./...
+    golangci-lint run
+    go test -race ./...
+    npm --prefix ui ci --no-audit --no-fund
+    npm --prefix ui run check
+    npm --prefix ui test
+    npm --prefix ui run build
+    ;;
+  build-image) build_image ;;
+  build-package) build_package ;;
+  publish-image)
+    build_image
+    ephemeral="ttl.sh/uds-killswitch-$(uuidgen | tr '[:upper:]' '[:lower:]'):24h"
+    docker tag "$image" "$ephemeral"
+    docker push "$ephemeral"
+    printf '%s\n' "$ephemeral"
+    ;;
+  demo) demo ;;
+  killswitch) request ;;
+  *) exit 2 ;;
+esac

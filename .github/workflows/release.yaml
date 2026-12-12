@@ -1,0 +1,77 @@
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version in major.minor.patch format
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yaml
+  release:
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6.2.0
+        with:
+          go-version: '1.27.3'
+      - uses: actions/setup-node@v6.3.0
+        with:
+          node-version: '26.13.0'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: defenseunicorns/setup-uds@d6add59d4c2ca789ed7c92741e91bd340b4e950b # v1.0.2
+        with:
+          version: v0.43.0
+      - name: Build and verify release assets
+        run: |
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "Release v$VERSION already exists" >&2
+            exit 1
+          fi
+          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          for arch in amd64 arm64; do
+            ARCH="$arch" IMAGE="$repository:$VERSION-$arch" uds run build-image --set "VERSION=$VERSION" --no-progress
+            ARCH="$arch" IMAGE="$repository:$VERSION-$arch" ./scripts/tasks build-package
+            uds zarf package inspect definition "dist/zarf-package-uds-killswitch-$arch-$VERSION.tar.zst"
+          done
+          IMAGE="$repository:$VERSION" uds zarf tools yq -i '.image = strenv(IMAGE)' charts/killswitch/values.yaml
+          uds zarf tools helm package charts/killswitch --version "$VERSION" --app-version "$VERSION" --destination dist
+      - name: Publish OCI images, Helm chart, and Zarf packages
+        run: |
+          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for arch in amd64 arm64; do
+            docker push "$repository:$VERSION-$arch"
+          done
+          docker buildx imagetools create --tag "$repository:$VERSION" \
+            "$repository:$VERSION-amd64" "$repository:$VERSION-arm64"
+          uds zarf tools helm push "dist/uds-killswitch-$VERSION.tgz" "oci://ghcr.io/$owner/charts"
+          for arch in amd64 arm64; do
+            uds zarf package publish "dist/zarf-package-uds-killswitch-$arch-$VERSION.tar.zst" \
+              "oci://ghcr.io/$owner/packages" --tag "$VERSION-$arch"
+          done
+      - name: Create GitHub release
+        run: |
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --generate-notes \
+            "dist/uds-killswitch-$VERSION.tgz" dist/zarf-package-uds-killswitch-*.tar.zst

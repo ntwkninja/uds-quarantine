@@ -1,0 +1,29 @@
+apiVersion: zarf.dev/v1beta1
+kind: ZarfPackageConfig
+metadata:
+  name: uds-killswitch
+  description: NetworkPolicy quarantine for UDS application packages
+  version: 0.1.0
+attachments:
+  readme: README.md
+  architecture: docs/architecture.md
+  operations: docs/operations.md
+values:
+  files: [charts/killswitch/values.yaml]
+components:
+  - name: uds-killswitch
+    images:
+      - name: localhost/uds-killswitch:0.1.0
+        source: daemon
+    charts:
+      - name: uds-killswitch
+        local:
+          path: charts/killswitch
+        namespace: uds-killswitch
+        values:
+          - sourcePath: .admin
+            targetPath: .admin
+          - sourcePath: .eligiblePackages
+            targetPath: .eligiblePackages
+          - sourcePath: .falco
+            targetPath: .falco

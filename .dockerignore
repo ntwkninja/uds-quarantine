@@ -1,0 +1,7 @@
+**
+!Dockerfile
+!dist
+!dist/killswitch
+!ui
+!ui/build
+!ui/build/**

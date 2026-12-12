@@ -1,0 +1,42 @@
+variables:
+  - name: MODE
+  - name: TARGET
+  - name: VERSION
+    default: 0.1.0
+  - name: REF
+  - name: KUBE_CONTEXT
+    default: k3d-uds
+  - name: DEMO_ADMIN_ENABLED
+    default: "true"
+  - name: DEMO_DOMAIN
+    default: uds.dev
+
+tasks:
+  - name: lint
+    description: Check Go formatting, lint, race tests, and UI
+    actions:
+      - cmd: ./scripts/tasks lint
+  - name: build-image
+    description: Build the local application image
+    actions:
+      - cmd: ./scripts/tasks build-image
+  - name: publish-image
+    description: Publish a 24-hour test image to ttl.sh
+    actions:
+      - cmd: ./scripts/tasks publish-image
+  - name: demo
+    description: Build and install in the selected existing UDS cluster
+    actions:
+      - cmd: ./scripts/tasks demo
+  - name: killswitch
+    description: Request quarantine on or off through the admin API
+    actions:
+      - cmd: ./scripts/tasks killswitch
+  - name: setup-falco
+    description: Read-only validation of the configured Falco log sources
+    actions:
+      - cmd: go run ./cmd/killswitch setup-falco
+  - name: release
+    description: Dispatch the GitHub release workflow with a version and ref
+    actions:
+      - cmd: gh workflow run release.yaml --ref "$REF" --raw-field "version=$VERSION"

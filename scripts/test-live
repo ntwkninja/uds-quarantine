@@ -1,0 +1,283 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+context=${KUBE_CONTEXT:-k3d-uds}
+k() { kubectl --context "$context" "$@"; }
+app_namespace=uds-killswitch
+a=ks-fixture-a
+b=ks-fixture-b
+test_image=python:3.13-alpine
+
+setup() {
+  for ns in "$a" "$b"; do
+    if [[ -n $(k get namespace "$ns" --ignore-not-found -o name) ]]; then
+      printf 'Fixture namespace already exists: %s\n' "$ns" >&2
+      exit 1
+    fi
+  done
+  k3d image import --cluster "${context#k3d-}" "$test_image"
+  fixture "$a" "$b"
+  fixture "$b" "$a"
+  for ns in "$a" "$b"; do
+    k -n "$ns" rollout status deployment/web --timeout=90s
+    k -n "$ns" wait package/app --for=jsonpath='{.status.phase}'=Ready --timeout=90s
+  done
+}
+
+fixture() {
+  local ns=$1 other=$2
+  k create -f - <<YAML
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: $ns
+  labels:
+    zarf.dev/agent: ignore
+    killswitch.uds.dev/fixture: "true"
+---
+apiVersion: uds.dev/v1alpha1
+kind: Package
+metadata:
+  name: app
+  namespace: $ns
+spec:
+  network:
+    allow:
+      - direction: Ingress
+        selector: {app: web}
+        remoteNamespace: $other
+        remoteSelector: {app: web}
+        port: 8080
+      - direction: Egress
+        selector: {app: web}
+        remoteNamespace: $other
+        remoteSelector: {app: web}
+        port: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: $ns
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: web}
+  template:
+    metadata:
+      labels: {app: web}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: web
+          image: $test_image
+          imagePullPolicy: IfNotPresent
+          command: [python, -m, http.server, "8080", --directory, /tmp]
+          ports:
+            - containerPort: 8080
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+YAML
+}
+
+probe() {
+  local ns=$1 deployment=$2 address=$3
+  k -n "$ns" exec "deploy/$deployment" -- python -c '
+import socket, sys
+try:
+    with socket.create_connection((sys.argv[1], 8080), timeout=1) as conn:
+        conn.sendall(b"GET / HTTP/1.0\r\n\r\n")
+        conn.settimeout(1)
+        response = conn.recv(1024)
+        if b"200 OK" in response:
+            print("connected")
+        else:
+            print("unexpected-http-response" if response else "blocked (peer closed)")
+except (TimeoutError, ConnectionResetError, ConnectionRefusedError, BrokenPipeError) as err:
+    print("blocked (" + type(err).__name__ + ")")
+' "$address"
+}
+
+wait_probe() {
+  local expected=$1 ns=$2 deployment=$3 destination=$4 outcome
+  for ((attempt=0; attempt<12; attempt++)); do
+    outcome=$(probe "$ns" "$deployment" "$destination")
+    if [[ "$outcome" == "$expected" || "$outcome" == "$expected ("* ]]; then
+      printf 'HTTP from %s/%s to %s: %s\n' "$ns" "$deployment" "$destination" "$outcome"
+      return
+    fi
+    sleep 1
+  done
+  printf 'Expected %s from %s to %s. Observed %s\n' "$expected" "$ns" "$destination" "$outcome" >&2
+  return 1
+}
+
+cold_peer() {
+  local name=$1
+  k -n "$b" get deployment web -o json |
+    jq --arg name "$name" '
+      {apiVersion,kind,metadata:{name:$name,namespace:.metadata.namespace},spec} |
+      .spec.selector.matchLabels.fixture=$name | .spec.template.metadata.labels.fixture=$name
+    ' | k -n "$b" create -f -
+  k -n "$b" rollout status "deployment/$name" --timeout=45s
+}
+
+policy() {
+  local operation=$1
+  k -n "$a" "$operation" --server-side --force-conflicts --field-manager=fixture-testing -f - <<YAML
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: fixture-custom-allow
+  namespace: $a
+  annotations:
+    example.test/changed: "true"
+spec:
+  podSelector:
+    matchLabels: {app: web}
+    matchExpressions:
+      - key: app
+        operator: Exists
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - {}
+  egress:
+    - {}
+YAML
+}
+
+set_fixture_state() {
+  local namespace_uid=$1 package_uid=$2 desired=$3 current reference expected phase stamp
+  current=$(k -n "$app_namespace" get quarantine "$namespace_uid" --ignore-not-found -o json)
+  stamp=$(date -u +%FT%TZ)
+  if [[ "$desired" == true ]]; then
+    expected=Released
+    phase="Policies applied"
+  else
+    expected="Policies applied"
+    phase=Released
+  fi
+  if [[ -z "$current" && "$desired" == true ]]; then
+    reference=$(jq -n --arg ns "$a" --arg nsUID "$namespace_uid" --arg pkgUID "$package_uid" --arg at "$stamp" \
+      '{apiVersion:"killswitch.uds.dev/v1alpha1",kind:"Quarantine",
+        metadata:{name:$nsUID}, spec:{namespace:$ns, package:"app", namespaceUID:$nsUID,
+          packageUID:$pkgUID, quarantine:true, reason:"Live quarantine test", requestedAt:$at}}' |
+      k -n "$app_namespace" create -f - -o jsonpath='{.metadata.generation}')
+  else
+    local patch
+    patch=$(jq -ce --arg ns "$a" --arg nsUID "$namespace_uid" --arg pkgUID "$package_uid" \
+      --arg expected "$expected" --argjson desired "$desired" --arg at "$stamp" '
+      if .spec.namespace == $ns and .spec.package == "app" and .spec.namespaceUID == $nsUID and
+        .spec.packageUID == $pkgUID and .spec.quarantine != $desired and
+        .status.observedGeneration == .metadata.generation and .status.phase == $expected
+      then [{op:"test",path:"/metadata/resourceVersion",value:.metadata.resourceVersion},
+        {op:"replace",path:"/spec/quarantine",value:$desired},
+        {op:"replace",path:"/spec/reason",value:(if $desired then "Live quarantine test" else "Live release test" end)},
+        {op:"replace",path:"/spec/requestedAt",value:$at}]
+      else error("fixture quarantine identity or prior state changed") end
+    ' <<< "$current")
+    reference=$(k -n "$app_namespace" patch quarantine "$namespace_uid" --type=json -p "$patch" -o jsonpath='{.metadata.generation}')
+  fi
+  k -n "$app_namespace" wait quarantine "$namespace_uid" \
+    --for="jsonpath={.status.observedGeneration}=$reference" --for="jsonpath={.status.phase}=$phase" --timeout=90s
+}
+
+run_checks() {
+  local pod_a pod_b identity_a identity_b ip_a ip_b namespace_uid package_uid state_uid
+  local next_generation edit guard_uid replacement cold ip_cold description generated intended
+  for ns in "$a" "$b"; do
+    [[ $(k get namespace "$ns" -o json | jq -r '.metadata.labels["killswitch.uds.dev/fixture"]') == true ]]
+  done
+  pod_a=$(k -n "$a" get pods -l 'app=web,!fixture' -o json | jq -cer '.items | if length == 1 then .[0] else error("expected one test pod") end')
+  pod_b=$(k -n "$b" get pods -l 'app=web,!fixture' -o json | jq -cer '.items | if length == 1 then .[0] else error("expected one test pod") end')
+  identity_a=$(jq -rc '[.metadata.uid,.status.containerStatuses[0].restartCount]' <<< "$pod_a")
+  identity_b=$(jq -rc '[.metadata.uid,.status.containerStatuses[0].restartCount]' <<< "$pod_b")
+  ip_a=$(jq -er .status.podIP <<< "$pod_a")
+  ip_b=$(jq -er .status.podIP <<< "$pod_b")
+  namespace_uid=$(k get ns "$a" -o jsonpath='{.metadata.uid}')
+  package_uid=$(k -n "$a" get package app -o jsonpath='{.metadata.uid}')
+
+  wait_probe connected "$b" web "$ip_a"
+  wait_probe connected "$a" web "$ip_b"
+  policy apply
+  set_fixture_state "$namespace_uid" "$package_uid" true
+  state_uid=$(k -n "$app_namespace" get quarantine "$namespace_uid" -o jsonpath='{.metadata.uid}')
+  k -n "$a" get networkpolicies -o json | jq -e --arg owner "$state_uid" '
+    any(.items[]; .metadata.name == "uds-killswitch-deny") and
+    any(.items[]; .metadata.name | contains("-egress-dns-")) and
+    all(.items[] | select((.spec.ingress // [] | length) + (.spec.egress // [] | length) > 0);
+      [.spec.podSelector.matchExpressions[]? | select(.key == "killswitch.uds.dev/suspended" and .values == [$owner]) | .operator]
+      | sort == ["In","NotIn"])
+  ' > /dev/null
+
+  # A new peer has no existing mesh transport to either target.
+  cold="web-cold-$(k -n "$app_namespace" get quarantine "$namespace_uid" -o jsonpath='{.metadata.generation}')"
+  cold_peer "$cold"
+  ip_cold=$(k -n "$b" get pod -l "fixture=$cold" -o jsonpath='{.items[0].status.podIP}')
+  wait_probe blocked "$b" "$cold" "$ip_a"
+  wait_probe blocked "$a" web "$ip_cold"
+  policy apply
+  description="fixture ingress alpha"
+  if [[ $(k -n "$a" get package app -o jsonpath='{.spec.network.allow[0].description}') == "$description" ]]; then
+    description="fixture ingress bravo"
+  fi
+  generated="allow-app-ingress-${description// /-}"
+  edit=$(jq -nc --arg desc "$description" --arg uid "$package_uid" \
+    '[{op:"test",path:"/metadata/uid",value:$uid},{op:"add",path:"/spec/network/allow/0/description",value:$desc}]')
+  next_generation=$(k -n "$a" patch package app --type=json -p "$edit" -o jsonpath='{.metadata.generation}')
+  k -n "$a" wait package/app --for="jsonpath={.status.observedGeneration}=$next_generation" \
+    --for='jsonpath={.status.phase}=Ready' --timeout=90s
+  k -n "$a" get networkpolicies -l "uds/package=app,uds/generation=$next_generation" -o json |
+    jq -e --arg owner "$state_uid" --arg name "$generated" '
+      any(.items[]; .metadata.name == $name) and
+      all(.items[] | select((.spec.ingress // [] | length) + (.spec.egress // [] | length) > 0);
+        [.spec.podSelector.matchExpressions[]? | select(.key == "killswitch.uds.dev/suspended" and .values == [$owner]) | .operator]
+        | sort == ["In","NotIn"])
+    ' >/dev/null
+  intended=$(k -n "$a" get networkpolicy "$generated" -o json | jq -cS '
+    {uid: .metadata.uid, spec} | del(.spec.podSelector.matchExpressions)' )
+  if k label namespace "$a" killswitch.uds.dev/quarantine- --dry-run=server >/dev/null 2>&1; then
+    printf '%s\n' 'Admission allowed removing the marker.' >&2
+    exit 1
+  fi
+  if k -n "$a" delete networkpolicy uds-killswitch-deny --dry-run=server >/dev/null 2>&1; then
+    printf '%s\n' 'Admission allowed deleting the guard.' >&2
+    exit 1
+  fi
+  guard_uid=$(k -n "$a" get networkpolicy uds-killswitch-deny -o jsonpath='{.metadata.uid}')
+  k --as="system:serviceaccount:$app_namespace:uds-killswitch" -n "$a" delete networkpolicy uds-killswitch-deny
+  k -n "$a" wait networkpolicy/uds-killswitch-deny --for=create --timeout=30s
+  replacement=$(k -n "$a" get networkpolicy uds-killswitch-deny -o jsonpath='{.metadata.uid}')
+  [[ "$replacement" != "$guard_uid" ]]
+  wait_probe blocked "$b" "$cold" "$ip_a"
+
+  set_fixture_state "$namespace_uid" "$package_uid" false
+  [[ $(k -n "$a" get networkpolicy "$generated" -o json | jq -cS '{uid: .metadata.uid, spec}') == "$intended" ]]
+  wait_probe connected "$b" "$cold" "$ip_a"
+  wait_probe connected "$a" web "$ip_cold"
+  k -n "$a" get networkpolicy fixture-custom-allow -o json | jq -e '
+    .metadata.annotations["example.test/changed"] == "true" and
+    .spec.podSelector.matchExpressions == [{"key":"app","operator":"Exists"}] and
+    .spec.ingress == [{}] and .spec.egress == [{}]
+  ' >/dev/null
+  [[ $(k -n "$a" get pod -l 'app=web,!fixture' -o json | jq -rc '.items[0] | [.metadata.uid,.status.containerStatuses[0].restartCount]') == "$identity_a" ]]
+  [[ $(k -n "$b" get pod -l 'app=web,!fixture' -o json | jq -rc '.items[0] | [.metadata.uid,.status.containerStatuses[0].restartCount]') == "$identity_b" ]]
+  printf '%s\n' 'Both fixture pods retained their UID and restart count.'
+}
+
+case ${1:-} in
+  setup) setup ;;
+  check) run_checks ;;
+  *) printf 'Usage: %s setup|check\n' "$0" >&2; exit 2 ;;
+esac
