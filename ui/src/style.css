@@ -1,0 +1,23 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    @apply min-h-screen bg-slate-950 text-slate-100 antialiased;
+  }
+
+  button, input {
+    @apply rounded-md border border-slate-600 px-3 py-1.5;
+  }
+
+  button {
+    @apply cursor-pointer whitespace-nowrap hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  input {
+    @apply bg-slate-950;
+  }
+
+  :focus-visible {
+    @apply outline-2 outline-offset-2 outline-sky-400;
+  }
+}

@@ -1,0 +1,58 @@
+apiVersion: uds.dev/v1alpha1
+kind: Package
+metadata:
+  name: uds-killswitch
+  namespace: {{ .Release.Namespace }}
+spec:
+  caBundle:
+    configMap:
+      name: uds-killswitch-ca
+      key: ca-bundle.pem
+  network:
+    allow:
+      - direction: Egress
+        selector:
+          app: uds-killswitch
+        remoteGenerated: KubeAPI
+        port: 6443
+        description: Kubernetes API access
+      {{- if .Values.admin.enabled }}
+      - direction: Egress
+        selector:
+          app: uds-killswitch
+        remoteNamespace: istio-tenant-gateway
+        remoteSelector:
+          app: tenant-ingressgateway
+        port: 443
+        description: Fetch Keycloak signing keys via HTTPS
+    expose:
+      - service: uds-killswitch
+        selector:
+          app: uds-killswitch
+        gateway: admin
+        host: {{ .Values.admin.host | quote }}
+        port: 8080
+  sso:
+    - name: UDS Kill-switch
+      clientId: uds-killswitch
+      fullScopeAllowed: false
+      enableAuthserviceSelector:
+        app: uds-killswitch
+      redirectUris:
+        - {{ printf "%s/auth" (include "killswitch.origin" .) | quote }}
+      webOrigins:
+        - {{ include "killswitch.origin" . | quote }}
+      groups:
+        anyOf:
+          - /UDS Core/Admin
+      protocolMappers:
+        - name: uds-killswitch-groups
+          protocol: openid-connect
+          protocolMapper: oidc-group-membership-mapper
+          config:
+            claim.name: groups
+            full.path: "true"
+            id.token.claim: "true"
+            access.token.claim: "true"
+            userinfo.token.claim: "false"
+      {{- end }}

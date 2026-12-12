@@ -1,0 +1,115 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: uds-killswitch
+  namespace: {{ .Release.Namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: uds-killswitch
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: uds-killswitch
+  template:
+    metadata:
+      labels:
+        app: uds-killswitch
+    spec:
+      serviceAccountName: uds-killswitch
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: {{ .Values.image | quote }}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          readinessProbe:
+            tcpSocket:
+              port: http
+          livenessProbe:
+            tcpSocket:
+              port: http
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: ADMIN_ORIGIN
+              value: {{ include "killswitch.origin" . | quote }}
+            - name: OIDC_ISSUER
+              value: {{ printf "https://sso.%s/realms/%s" .Values.admin.domain .Values.admin.realm | quote }}
+            - name: OIDC_TOKEN_HEADER
+              value: {{ .Values.admin.tokenHeader | quote }}
+            {{- if .Values.admin.enabled }}
+            - name: OIDC_CA_FILE
+              value: /etc/uds-ca/ca-bundle.pem
+            {{- end }}
+            - name: OIDC_DIAL_ADDRESS
+              value: {{ .Values.admin.issuerDialAddress | quote }}
+            - name: ELIGIBLE_PACKAGES
+              value: {{ .Values.eligiblePackages | toJson | quote }}
+            - name: FALCO_ENABLED
+              value: {{ .Values.falco.enabled | quote }}
+            - name: FALCO_NAMESPACE
+              value: {{ .Values.falco.namespace | quote }}
+            - name: FALCO_DAEMONSET
+              value: {{ .Values.falco.daemonSet | quote }}
+            - name: FALCO_CONTAINER
+              value: {{ .Values.falco.container | quote }}
+            - name: FALCO_CONFIGMAP
+              value: {{ .Values.falco.configMap | quote }}
+            - name: FALCO_PRIORITY
+              value: {{ .Values.falco.priority | quote }}
+            - name: FALCO_RULES
+              value: {{ .Values.falco.rules | toJson | quote }}
+          {{- if .Values.admin.enabled }}
+          volumeMounts:
+            - name: uds-ca
+              mountPath: /etc/uds-ca
+              readOnly: true
+      volumes:
+        - name: uds-ca
+          configMap:
+            name: {{ .Values.admin.caConfigMap | quote }}
+            optional: true
+          {{- end }}
+{{- if .Values.admin.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: uds-killswitch
+  namespace: {{ .Release.Namespace }}
+spec:
+  type: ClusterIP
+  selector:
+    app: uds-killswitch
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+{{- end }}

@@ -1,0 +1,124 @@
+<script lang="ts">
+  import { onMount } from 'svelte'
+  import { listPackages, setQuarantine, type PackageRow } from '$lib/api'
+  import '../style.css'
+
+  let rows = $state<PackageRow[]>([])
+  let loading = $state(true)
+  let saving = $state(false)
+  let loadError = $state('')
+  let actionError = $state('')
+  let selection = $state<{ row: PackageRow; on: boolean }>()
+  let reason = $state('')
+  let refreshID = 0
+
+  async function refresh() {
+    const id = ++refreshID
+    try {
+      const current = await listPackages()
+      if (id !== refreshID) return
+      rows = current
+      loadError = ''
+    } catch (error) {
+      if (id === refreshID) loadError = error instanceof Error ? error.message : 'Package status unavailable.'
+    } finally {
+      if (id === refreshID) loading = false
+    }
+  }
+
+  onMount(() => {
+    void refresh()
+    const timer = setInterval(refresh, 4000)
+    return () => clearInterval(timer)
+  })
+
+  async function submit(event: SubmitEvent) {
+    event.preventDefault()
+    if (!selection || saving) return
+    saving = true
+    actionError = ''
+    try {
+      await setQuarantine(selection.row, selection.on, reason.trim())
+      selection = undefined
+      reason = ''
+      await refresh()
+    } catch (error) {
+      actionError = error instanceof Error ? error.message : 'Request failed.'
+    } finally {
+      saving = false
+    }
+  }
+</script>
+
+<svelte:head>
+  <title>UDS Kill-switch</title>
+  <meta name="description" content="NetworkPolicy quarantine for UDS application packages" />
+</svelte:head>
+
+<main class="mx-auto max-w-6xl px-5 py-10 sm:px-8">
+  <h1 class="text-3xl font-semibold tracking-tight">UDS Kill-switch</h1>
+  <p class="mt-2 text-sm text-slate-300">Quarantine restricts fresh network transports. Existing mesh tunnels can carry new HTTP requests after policies are applied.</p>
+
+  {#if loadError}
+    <p role="status" class="mt-5 text-rose-300">{loadError}</p>
+  {/if}
+
+  {#if loading}
+    <p role="status" class="mt-6">Loading packages…</p>
+  {:else if rows.length === 0 && !loadError}
+    <p class="mt-6">No eligible packages found.</p>
+  {:else if rows.length}
+    <div class="mt-6 overflow-x-auto rounded-lg border border-slate-700 bg-slate-900">
+      <table class="w-full border-collapse text-left text-sm">
+        <caption class="sr-only">Application packages</caption>
+        <thead class="bg-slate-800 text-slate-200">
+          <tr>
+            <th scope="col" class="p-3">Namespace</th>
+            <th scope="col" class="p-3">Package</th>
+            <th scope="col" class="p-3">Status</th>
+            <th scope="col" class="p-3">Reason</th>
+            <th scope="col" class="p-3">Action</th>
+          </tr>
+        </thead>
+        <tbody>
+          {#each rows as row (row.packageUID)}
+            <tr class="border-t border-slate-700">
+              <td class="p-3 font-mono">{row.namespace}</td>
+              <th scope="row" class="p-3 font-medium">{row.package}</th>
+              <td class="p-3">
+                <span class:text-rose-300={row.phase === 'Error'}
+                  class:text-amber-300={row.phase === 'Pending'}>{row.phase}</span>
+                {#if row.message}<p class="mt-1 text-slate-300">{row.message}</p>{/if}
+              </td>
+              <td class="max-w-64 break-words p-3 text-slate-300">{row.reason || '—'}</td>
+              <td class="p-3">
+                <button disabled={saving || !!loadError || (row.phase === 'Pending' && !row.quarantine)}
+                  onclick={() => {
+                    selection = { row, on: !row.quarantine && row.phase !== 'Error' }
+                    reason = ''
+                    actionError = ''
+                  }}>
+                  {row.quarantine || row.phase === 'Error' ? 'Unquarantine' : 'Quarantine'}
+                </button>
+              </td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
+  {/if}
+
+  {#if selection}
+    <form class="mt-5 grid max-w-xl gap-3 rounded-lg border border-slate-700 bg-slate-900 p-4" onsubmit={submit}>
+      <label for="reason">
+        {selection.on ? 'Quarantine' : 'Unquarantine'} {selection.row.namespace}/{selection.row.package}
+      </label>
+      <input id="reason" placeholder="Reason" aria-label="Reason" bind:value={reason} required maxlength="256" />
+      {#if actionError}<p role="alert" class="text-rose-300">{actionError}</p>{/if}
+      <div class="flex gap-2">
+        <button type="submit" class="border-sky-500 bg-sky-950" disabled={saving || !reason.trim()}>Confirm</button>
+        <button type="button" disabled={saving} onclick={() => (selection = undefined)}>Cancel</button>
+      </div>
+    </form>
+  {/if}
+</main>

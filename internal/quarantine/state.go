@@ -1,0 +1,271 @@
+package quarantine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
+)
+
+var (
+	Packages    = schema.GroupVersionResource{Group: "uds.dev", Version: "v1alpha1", Resource: "packages"}
+	Quarantines = schema.GroupVersionResource{Group: "killswitch.uds.dev", Version: "v1alpha1", Resource: "quarantines"}
+	ErrTarget   = errors.New("package is missing, ineligible, or its identity changed")
+	ErrConflict = errors.New("quarantine belongs to a previous package identity")
+)
+
+type Target struct {
+	Namespace    string    `json:"namespace"`
+	Package      string    `json:"package"`
+	PackageUID   types.UID `json:"packageUID"`
+	NamespaceUID types.UID `json:"namespaceUID"`
+}
+
+type Spec struct {
+	Target      `json:",inline"`
+	Quarantine  bool   `json:"quarantine"`
+	Reason      string `json:"reason"`
+	RequestedAt string `json:"requestedAt"`
+}
+
+type Status struct {
+	ObservedGeneration int64  `json:"observedGeneration"`
+	Phase              string `json:"phase"`
+	Message            string `json:"message,omitempty"`
+}
+
+type Row struct {
+	Spec
+	Status
+}
+
+type Store struct {
+	writeMu        sync.Mutex
+	Kube           kubernetes.Interface
+	Dynamic        dynamic.Interface
+	Namespace      string
+	FalcoNamespace string
+	Eligible       map[string]string
+}
+
+func (s *Store) States() dynamic.ResourceInterface {
+	return s.Dynamic.Resource(Quarantines).Namespace(s.Namespace)
+}
+
+func Protected(namespace, self string) bool {
+	switch namespace {
+	case self, "default", "authservice", "envoy-default-gateway", "envoy-gateway-system", "falco", "grafana",
+		"istio-admin-gateway", "istio-egress-ambient", "istio-egress-gateway", "istio-passthrough-gateway",
+		"istio-system", "istio-tenant-gateway",
+		"keycloak", "loki", "metrics-server", "monitoring", "pepr-system", "prometheus-stack",
+		"uds-crds", "uds-dev-stack", "uds-policy-exemptions", "uds-portal", "vector", "velero", "zarf":
+		return true
+	}
+	return strings.HasPrefix(namespace, "kube-")
+}
+
+func ParseEligible(entries []string, self string) (map[string]string, error) {
+	out := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		namespace, name, ok := strings.Cut(entry, "/")
+		if !ok || len(validation.IsDNS1123Label(namespace)) != 0 ||
+			len(validation.IsDNS1123Subdomain(name)) != 0 || Protected(namespace, self) || out[namespace] != "" {
+			return nil, fmt.Errorf("invalid or duplicate eligible package %q", entry)
+		}
+		out[namespace] = name
+	}
+	return out, nil
+}
+
+// A Package is eligible only when it is the sole Package in its namespace.
+func (s *Store) targetFor(ns *corev1.Namespace, pkg *unstructured.Unstructured) (Target, error) {
+	if s.protectedNamespace(ns.Name) || protectedOwner(ns.Labels) || protectedOwner(pkg.GetLabels()) ||
+		ns.DeletionTimestamp != nil || pkg.GetDeletionTimestamp() != nil ||
+		(len(s.Eligible) != 0 && s.Eligible[ns.Name] != pkg.GetName()) {
+		return Target{}, ErrTarget
+	}
+	return Target{Namespace: ns.Name, Package: pkg.GetName(), PackageUID: pkg.GetUID(), NamespaceUID: ns.UID}, nil
+}
+
+func (s *Store) protectedNamespace(namespace string) bool {
+	return namespace == s.FalcoNamespace || Protected(namespace, s.Namespace)
+}
+
+func protectedOwner(labels map[string]string) bool {
+	switch labels["zarf.dev/package"] {
+	case "core", "core-base", "core-monitoring", "core-runtime-security", "core-identity-authorization",
+		"core-backup-restore", "core-logging", "core-portal", "core-metrics-server", "core-crds":
+		return true
+	}
+	return false
+}
+
+// An empty name resolves the only Package in a named namespace for a Falco alert.
+func (s *Store) Resolve(ctx context.Context, namespace, name string) (Target, error) {
+	if s.protectedNamespace(namespace) || (len(s.Eligible) != 0 && s.Eligible[namespace] == "") {
+		return Target{}, ErrTarget
+	}
+	ns, err := s.Kube.CoreV1().Namespaces().Get(ctx, namespace, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return Target{}, ErrTarget
+	}
+	if err != nil {
+		return Target{}, err
+	}
+	packages, err := s.Dynamic.Resource(Packages).Namespace(namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return Target{}, err
+	}
+	if len(packages.Items) != 1 || (name != "" && packages.Items[0].GetName() != name) {
+		return Target{}, ErrTarget
+	}
+	return s.targetFor(ns, &packages.Items[0])
+}
+
+func (s *Store) Discover(ctx context.Context) ([]Target, error) {
+	packages, err := s.Dynamic.Resource(Packages).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	namespaces, err := s.Kube.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	byNamespace := make(map[string]*unstructured.Unstructured)
+	for i := range packages.Items {
+		pkg := &packages.Items[i]
+		name := pkg.GetNamespace()
+		if _, exists := byNamespace[name]; exists {
+			byNamespace[name] = nil
+		} else {
+			byNamespace[name] = pkg
+		}
+	}
+	var targets []Target
+	for i := range namespaces.Items {
+		ns := &namespaces.Items[i]
+		if pkg := byNamespace[ns.Name]; pkg != nil {
+			if target, err := s.targetFor(ns, pkg); err == nil {
+				targets = append(targets, target)
+			}
+		}
+	}
+	return targets, nil
+}
+
+func ValidReason(reason string) bool {
+	return strings.TrimSpace(reason) != "" && len(reason) <= 256 && strings.IndexFunc(reason, unicode.IsControl) < 0
+}
+
+func Decode(state *unstructured.Unstructured) (Spec, Status, error) {
+	var spec Spec
+	var status Status
+	fields, found, err := unstructured.NestedMap(state.Object, "spec")
+	if err != nil || !found {
+		return spec, status, errors.New("missing or invalid quarantine spec")
+	}
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(fields, &spec); err != nil {
+		return spec, status, err
+	}
+	if fields, found, _ := unstructured.NestedMap(state.Object, "status"); found {
+		return spec, status, runtime.DefaultUnstructuredConverter.FromUnstructured(fields, &status)
+	}
+	return spec, status, nil
+}
+
+// Request persists intent with a resource-version precondition. A Falco event
+// can only activate a state newer than its last committed manual decision.
+func (s *Store) Request(ctx context.Context, target Target, on bool, reason string, publicationTime time.Time) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		ns, err := s.Kube.CoreV1().Namespaces().Get(ctx, target.Namespace, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) || (err == nil && (ns.UID != target.NamespaceUID || ns.DeletionTimestamp != nil)) {
+			return ErrTarget
+		}
+		if err != nil {
+			return err
+		}
+
+		state, err := s.States().Get(ctx, string(target.NamespaceUID), metav1.GetOptions{})
+		create := apierrors.IsNotFound(err)
+		if err != nil && !create {
+			return err
+		}
+		if create && !on {
+			return ErrTarget
+		}
+		if on {
+			live, err := s.Resolve(ctx, target.Namespace, target.Package)
+			if err != nil {
+				return err
+			}
+			if live != target {
+				return ErrTarget
+			}
+		}
+
+		stamp := time.Now().UTC()
+		if !publicationTime.IsZero() {
+			stamp = publicationTime.UTC()
+		}
+		if !create {
+			spec, status, err := Decode(state)
+			if err != nil {
+				return err
+			}
+			if spec.Target != target && (!on || spec.Quarantine || status.Phase != "Released" ||
+				status.ObservedGeneration != state.GetGeneration() || ns.Labels[Marker] != "") {
+				return ErrConflict
+			}
+			if !publicationTime.IsZero() {
+				previous, err := time.Parse(time.RFC3339Nano, spec.RequestedAt)
+				if err != nil {
+					return err
+				}
+				if !stamp.After(previous) || spec.Quarantine {
+					return nil
+				}
+			}
+		}
+		fields, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&Spec{
+			Target: target, Quarantine: on, Reason: reason, RequestedAt: stamp.Format(time.RFC3339Nano),
+		})
+		if err != nil {
+			return err
+		}
+		if create {
+			if ns.Labels[Marker] != "" {
+				return ErrConflict
+			}
+			state = &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": Quarantines.Group + "/" + Quarantines.Version, "kind": "Quarantine",
+				"metadata": map[string]any{"name": string(target.NamespaceUID), "namespace": s.Namespace},
+				"spec":     fields,
+			}}
+			_, err = s.States().Create(ctx, state, metav1.CreateOptions{})
+			if apierrors.IsAlreadyExists(err) {
+				return apierrors.NewConflict(Quarantines.GroupResource(), state.GetName(), err)
+			}
+			return err
+		}
+		state.Object["spec"] = fields
+		_, err = s.States().Update(ctx, state, metav1.UpdateOptions{})
+		return err
+	})
+}

@@ -1,0 +1,5 @@
+/dist/
+/ui/node_modules/
+/ui/.svelte-kit/
+/ui/build/
+*.tar.zst

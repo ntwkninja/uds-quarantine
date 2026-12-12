@@ -1,0 +1,7 @@
+apiVersion: v2
+name: uds-killswitch
+description: NetworkPolicy quarantine for UDS application packages
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.36.0-0"

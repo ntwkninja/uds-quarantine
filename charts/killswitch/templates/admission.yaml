@@ -1,0 +1,178 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: uds-killswitch-suspend-policy
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: IfNeeded
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: killswitch.uds.dev/quarantine
+          operator: Exists
+    resourceRules:
+      - apiGroups: ["networking.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["networkpolicies"]
+        scope: Namespaced
+  matchConditions:
+    - name: has-allows
+      expression: >
+        (has(object.spec.ingress) && size(object.spec.ingress) > 0) ||
+        (has(object.spec.egress) && size(object.spec.egress) > 0)
+    - name: skip-validation-probe
+      expression: >
+        !(request.userInfo.username == '{{ include "killswitch.serviceAccount" . }}' &&
+          has(request.dryRun) && request.dryRun &&
+          has(object.metadata.name) && object.metadata.name == 'uds-killswitch-validation-probe')
+  mutations:
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: >
+          [JSONPatch{op: "add", path: "/spec/podSelector/matchExpressions", value:
+            (has(object.spec.podSelector.matchExpressions)
+              ? object.spec.podSelector.matchExpressions.filter(e, e.key != 'killswitch.uds.dev/suspended')
+                  .map(e, Object.spec.podSelector.matchExpressions{key: e.key, operator: e.operator,
+                    values: has(e.values) ? e.values : []})
+              : [])
+            + [Object.spec.podSelector.matchExpressions{key: 'killswitch.uds.dev/suspended', operator: 'In', values: [namespaceObject.metadata.labels['killswitch.uds.dev/quarantine']]},
+               Object.spec.podSelector.matchExpressions{key: 'killswitch.uds.dev/suspended', operator: 'NotIn', values: [namespaceObject.metadata.labels['killswitch.uds.dev/quarantine']]}]}]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: uds-killswitch-suspend-policy
+spec:
+  policyName: uds-killswitch-suspend-policy
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: uds-killswitch-deny-allows
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: killswitch.uds.dev/quarantine
+          operator: Exists
+    resourceRules:
+      - apiGroups: ["networking.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["networkpolicies"]
+        scope: Namespaced
+  variables:
+    - name: hasAllows
+      expression: >
+        (has(object.spec.ingress) && size(object.spec.ingress) > 0) ||
+        (has(object.spec.egress) && size(object.spec.egress) > 0)
+    - name: expressions
+      expression: 'has(object.spec.podSelector.matchExpressions) ? object.spec.podSelector.matchExpressions : []'
+  validations:
+    - expression: >
+        !variables.hasAllows ||
+        (variables.expressions.exists(e, e.key == 'killswitch.uds.dev/suspended' && e.operator == 'In' && has(e.values) && e.values == [namespaceObject.metadata.labels['killswitch.uds.dev/quarantine']]) &&
+         variables.expressions.exists(e, e.key == 'killswitch.uds.dev/suspended' && e.operator == 'NotIn' && has(e.values) && e.values == [namespaceObject.metadata.labels['killswitch.uds.dev/quarantine']]))
+      message: quarantine requires suspended NetworkPolicy allows
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: uds-killswitch-deny-allows
+spec:
+  policyName: uds-killswitch-deny-allows
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: uds-killswitch-protect-marker
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["namespaces"]
+        scope: Cluster
+  variables:
+    - name: key
+      expression: "'killswitch.uds.dev/quarantine'"
+    - name: marker
+      expression: >
+        has(object.metadata.labels) && variables.key in object.metadata.labels
+        ? [object.metadata.labels[variables.key]] : []
+    - name: previous
+      expression: >
+        oldObject != null && has(oldObject.metadata.labels) && variables.key in oldObject.metadata.labels
+        ? [oldObject.metadata.labels[variables.key]] : []
+  validations:
+    - expression: >
+        variables.marker == variables.previous ||
+        request.userInfo.username == '{{ include "killswitch.serviceAccount" . }}'
+      message: the quarantine namespace marker is owned by uds-killswitch
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: uds-killswitch-protect-marker
+spec:
+  policyName: uds-killswitch-protect-marker
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: uds-killswitch-protect-policy
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["networking.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["networkpolicies"]
+        scope: Namespaced
+  variables:
+    - name: name
+      expression: 'object == null ? oldObject.metadata.name : (has(object.metadata.name) ? object.metadata.name : "")'
+    - name: marker
+      expression: >
+        namespaceObject != null && has(namespaceObject.metadata.labels) &&
+        'killswitch.uds.dev/quarantine' in namespaceObject.metadata.labels
+    - name: key
+      expression: "'killswitch.uds.dev/suspended'"
+    - name: reserved
+      expression: >
+        object != null && has(object.spec.podSelector.matchExpressions)
+        ? object.spec.podSelector.matchExpressions.filter(e, e.key == variables.key) : []
+    - name: previous
+      expression: >
+        oldObject != null && has(oldObject.spec.podSelector.matchExpressions)
+        ? oldObject.spec.podSelector.matchExpressions.filter(e, e.key == variables.key) : []
+  validations:
+    - expression: >
+        variables.name != 'uds-killswitch-deny' ||
+        request.userInfo.username == '{{ include "killswitch.serviceAccount" . }}' ||
+        (request.operation == 'DELETE' && namespaceObject != null && has(namespaceObject.metadata.deletionTimestamp))
+      message: the deny NetworkPolicy is owned by uds-killswitch
+    - expression: >
+        request.operation != 'UPDATE' || !variables.marker || variables.previous.size() == 0 ||
+        variables.previous.all(e, has(e.values) &&
+          e.values == [namespaceObject.metadata.labels['killswitch.uds.dev/quarantine']])
+      message: existing NetworkPolicy uses the reserved suspension selector
+    - expression: >
+        variables.reserved.size() == 0 || variables.marker || variables.reserved == variables.previous ||
+        request.userInfo.username == '{{ include "killswitch.serviceAccount" . }}'
+      message: the suspension selector is owned by uds-killswitch
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: uds-killswitch-protect-policy
+spec:
+  policyName: uds-killswitch-protect-policy
+  validationActions: [Deny]

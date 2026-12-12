@@ -1,0 +1,82 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: quarantines.killswitch.uds.dev
+spec:
+  group: killswitch.uds.dev
+  scope: Namespaced
+  names:
+    plural: quarantines
+    singular: quarantine
+    kind: Quarantine
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Namespace
+          type: string
+          jsonPath: .spec.namespace
+        - name: Package
+          type: string
+          jsonPath: .spec.package
+        - name: Desired
+          type: boolean
+          jsonPath: .spec.quarantine
+        - name: Status
+          type: string
+          jsonPath: .status.phase
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [namespace, package, namespaceUID, packageUID, quarantine, reason, requestedAt]
+              properties:
+                namespace:
+                  type: string
+                  maxLength: 63
+                  pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+                  x-kubernetes-validations:
+                    - rule: self == oldSelf
+                      message: target namespace is immutable
+                package:
+                  type: string
+                  maxLength: 253
+                  pattern: '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+                namespaceUID:
+                  type: string
+                  minLength: 1
+                  maxLength: 63
+                  x-kubernetes-validations:
+                    - rule: self == oldSelf
+                      message: target namespace UID is immutable
+                packageUID:
+                  type: string
+                  minLength: 1
+                  maxLength: 63
+                quarantine:
+                  type: boolean
+                reason:
+                  type: string
+                  minLength: 1
+                  maxLength: 256
+                requestedAt:
+                  type: string
+                  format: date-time
+            status:
+              type: object
+              required: [observedGeneration, phase]
+              properties:
+                observedGeneration:
+                  type: integer
+                  format: int64
+                phase:
+                  type: string
+                  enum: [Pending, "Policies applied", Released, Error]
+                message:
+                  type: string
