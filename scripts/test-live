@@ -128,14 +128,18 @@ cold_peer() {
   k -n "$b" get deployment web -o json |
     jq --arg name "$name" '
       {apiVersion,kind,metadata:{name:$name,namespace:.metadata.namespace},spec} |
-      .spec.selector.matchLabels.fixture=$name | .spec.template.metadata.labels.fixture=$name
+      .spec.selector.matchLabels.fixture=$name | .spec.template.metadata.labels.fixture=$name |
+      .spec.template.spec.containers[0].readinessProbe =
+        {exec:{command:["python","-c","import socket; socket.create_connection((\"127.0.0.1\", 8080), timeout=3).close()"]},
+         periodSeconds:2, timeoutSeconds:5}
     ' | k -n "$b" create -f -
   k -n "$b" rollout status "deployment/$name" --timeout=45s
 }
 
 policy() {
-  local operation=$1
-  k -n "$a" "$operation" --server-side --force-conflicts --field-manager=fixture-testing -f - <<YAML
+  local manager=$1 selector=$2
+  shift 2
+  k -n "$a" apply --server-side --field-manager="$manager" "$@" -f - <<YAML
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -147,7 +151,7 @@ spec:
   podSelector:
     matchLabels: {app: web}
     matchExpressions:
-      - key: app
+      - key: $selector
         operator: Exists
   policyTypes: [Ingress, Egress]
   ingress:
@@ -210,7 +214,9 @@ run_checks() {
 
   wait_probe connected "$b" web "$ip_a"
   wait_probe connected "$a" web "$ip_b"
-  policy apply
+  # Claim the disposable selector with a differing value to clear any legacy co-owner.
+  policy fixture-ssa app.kubernetes.io/verification --force-conflicts
+  policy fixture-ssa app
   set_fixture_state "$namespace_uid" "$package_uid" true
   state_uid=$(k -n "$app_namespace" get quarantine "$namespace_uid" -o jsonpath='{.metadata.uid}')
   k -n "$a" get networkpolicies -o json | jq -e --arg owner "$state_uid" '
@@ -227,7 +233,7 @@ run_checks() {
   ip_cold=$(k -n "$b" get pod -l "fixture=$cold" -o jsonpath='{.items[0].status.podIP}')
   wait_probe blocked "$b" "$cold" "$ip_a"
   wait_probe blocked "$a" web "$ip_cold"
-  policy apply
+  policy fixture-ssa app
   description="fixture ingress alpha"
   if [[ $(k -n "$a" get package app -o jsonpath='{.spec.network.allow[0].description}') == "$description" ]]; then
     description="fixture ingress bravo"
@@ -271,6 +277,8 @@ run_checks() {
     .spec.podSelector.matchExpressions == [{"key":"app","operator":"Exists"}] and
     .spec.ingress == [{}] and .spec.egress == [{}]
   ' >/dev/null
+  policy fixture-ssa app.kubernetes.io/verification
+  policy fixture-ssa app
   [[ $(k -n "$a" get pod -l 'app=web,!fixture' -o json | jq -rc '.items[0] | [.metadata.uid,.status.containerStatuses[0].restartCount]') == "$identity_a" ]]
   [[ $(k -n "$b" get pod -l 'app=web,!fixture' -o json | jq -rc '.items[0] | [.metadata.uid,.status.containerStatuses[0].restartCount]') == "$identity_b" ]]
   printf '%s\n' 'Both fixture pods retained their UID and restart count.'

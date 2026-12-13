@@ -3,10 +3,11 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 version=${VERSION:-0.1.0}
-arch=${ARCH:-$(go env GOARCH)}
+arch=${ARCH:-}
 image=${IMAGE:-localhost/uds-killswitch:$version}
 
 build_image() {
+  arch=${arch:-$(go env GOARCH)}
   npm --prefix ui ci --no-audit --no-fund
   npm --prefix ui run build
   mkdir -p dist
@@ -14,7 +15,8 @@ build_image() {
   docker build --platform="linux/$arch" --build-arg "VERSION=$version" --tag "$image" .
 }
 
-build_package() {
+build_package() (
+  arch=${arch:-$(go env GOARCH)}
   local output
   output=$(pwd)/dist
   staging_dir=$(mktemp -d)
@@ -29,7 +31,7 @@ build_package() {
     --cache "${ZARF_CACHE:-$output/zarf-cache}"
   rm -rf -- "$staging_dir"
   trap - EXIT
-}
+)
 
 request() {
   local mode=${MODE:-} target=${TARGET:-}
@@ -62,7 +64,7 @@ request() {
     --argjson quarantine "$desired" '
       map(select(.namespace == $ns and .package == $pkg)) |
       if length != 1 then error("package is absent from the admin API") else .[0] end |
-      {namespaceUID, packageUID, quarantine: $quarantine, reason: $reason}
+      {namespaceUID, packageUID, revision, quarantine: $quarantine, reason: $reason}
     ' <<< "$state")
   status=$(printf 'Authorization: Bearer %s\n' "${KILLSWITCH_TOKEN:-}" |
     curl "${curl_options[@]}" "${headers[@]}" "${credentials[@]}" --request PUT --data "$payload" \
@@ -78,14 +80,23 @@ demo() {
   local context=${KUBE_CONTEXT:-k3d-uds}
   local domain=${DEMO_DOMAIN:-uds.dev}
   local enabled=${DEMO_ADMIN_ENABLED:-true}
-  if [[ $(kubectl config current-context) != "$context" ]]; then
-    printf 'The current Kubernetes context must be %s.\n' "$context" >&2
-    exit 1
-  fi
-  build_image
-  build_package
   values_dir=$(mktemp -d)
   trap 'rm -rf -- "$values_dir"' EXIT
+  local pinned_config="$values_dir/kubeconfig"
+  (umask 077
+    kubectl --context "$context" config view --minify --flatten --raw -o json |
+      jq -e --arg context "$context" '
+        if any(.contexts[]; .name == $context) then .["current-context"] = $context
+        else error("selected context is missing from the kubeconfig") end
+      ' >"$pinned_config")
+  export KUBECONFIG="$pinned_config"
+
+  # Zarf rewrites image names. A fresh tag ensures both Helm and the
+  # node see a new identity even when development package versions repeat.
+  if [[ ${image##*/} == *:* ]]; then image=${image%:*}; fi
+  image="$image:$version-dev-$(uuidgen | tr '[:upper:]' '[:lower:]')"
+  build_image
+  build_package
   local values_file="$values_dir/values.yaml"
   jq -n --arg domain "$domain" --argjson enabled "$enabled" \
     --argjson packages "${DEMO_ELIGIBLE_PACKAGES:-[]}" \
