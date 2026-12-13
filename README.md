@@ -4,9 +4,35 @@
 
 Quarantine suspends a discovered UDS application package's namespace NetworkPolicy allows. Workloads keep running. Core components and system namespaces are excluded by default. NetworkPolicy propagation is asynchronous, and **Policies applied** describes API state.
 
-## Run
+## Install v0.0.1
 
-Kubernetes 1.36 or later with both stable `admissionregistration.k8s.io/v1` admission policy APIs, a working NetworkPolicy provider, and initialized UDS Core are required. The live test uses Kubernetes v1.37.2+k3s1 and UDS Core v1.16.0.
+Use `kubectl` and UDS CLI 0.43.0 with a context that can deploy to an existing, initialized UDS Core cluster. Kubernetes 1.36 or later, stable `admissionregistration.k8s.io/v1` `MutatingAdmissionPolicy` and `ValidatingAdmissionPolicy` APIs, and a working NetworkPolicy provider are required. The default configuration uses Core's Admin Gateway, authservice, and Falco. The Zarf package contains the chart and image. Deployment works without a source checkout, Go, Node.js, or Docker. [UDS CLI 0.43.0](https://github.com/defenseunicorns/uds-cli/releases/tag/v0.43.0)
+
+Check your kubeconfig context. Set `ARCH` to match the cluster nodes (`amd64` or `arm64`) and `CORE_DOMAIN` to the domain configured in UDS Core.
+
+```sh
+kubectl config current-context
+ARCH=amd64
+CORE_DOMAIN=uds.dev
+uds zarf package deploy "oci://ghcr.io/slaskawi/packages/uds-quarantine:0.0.1-${ARCH}" \
+  --architecture "$ARCH" --set-values "admin.domain=$CORE_DOMAIN" --confirm
+```
+
+To deploy a local archive, download `zarf-package-uds-quarantine-<arch>-0.0.1.tar.zst` from the [v0.0.1 GitHub release](https://github.com/slaskawi/uds-quarantine/releases/tag/v0.0.1) and use its local path in place of the OCI reference.
+
+Wait for the rollout and for UDS Core to report the current Package generation as Ready. Then print the Admin Gateway URL.
+
+```sh
+kubectl -n uds-quarantine rollout status deployment/uds-quarantine --timeout=120s &&
+generation=$(kubectl -n uds-quarantine get package.uds.dev/uds-quarantine -o jsonpath='{.metadata.generation}') &&
+kubectl -n uds-quarantine wait package.uds.dev/uds-quarantine \
+  --for="jsonpath={.status.observedGeneration}=$generation" --for='jsonpath={.status.phase}=Ready' --timeout=120s &&
+kubectl -n uds-quarantine get package.uds.dev uds-quarantine -o 'jsonpath=https://{.status.endpoints[0]}{"\n"}'
+```
+
+Open the printed URL (for example, `https://quarantine.admin.uds.dev`) and sign in as a member of `/UDS Core/Admin`.
+
+## Run from source
 
 Development requires mise 2026.12.2 or later. [`mise.toml`](mise.toml) pins Go, Node.js (with npm), the UDS CLI, golangci-lint, Helm, kubectl, jq, actionlint, and the GitHub CLI. Image builds, local packaging, and the demo also need the host Docker CLI and a running daemon.
 
@@ -50,11 +76,11 @@ mise exec -- ./scripts/tasks build-package
 mise exec -- helm lint charts/quarantine --kube-version 1.37.2
 ```
 
-`uds run publish-image` pushes a separately tagged 24-hour test image to ttl.sh. After the repository is uploaded and Actions is enabled, `uds run release --set REF=main --set VERSION=0.1.0` dispatches the release workflow. The workflow tests the change, builds Linux amd64 and arm64 assets, and publishes versioned images, Helm and Zarf packages, and a GitHub Release. Publication reserves the version tag first. A failed partial publication keeps that version reserved.
+`uds run publish-image` pushes a separately tagged 24-hour test image to ttl.sh. `uds run release --set REF=main --set VERSION=0.1.0` dispatches the release workflow. The workflow tests the change, builds Linux amd64 and arm64 assets, and publishes versioned images, Helm and Zarf packages, and a GitHub Release. Publication reserves the version tag first. A failed partial publication keeps that version reserved.
 
 ## Tested scenarios
 
-Live checks ran on 2026-12-13 in single-node arm64 `k3d-uds` with Kubernetes v1.37.2+k3s1, UDS Core v1.16.0 and Istio ambient 1.32.0. They used disposable application packages `ks-fixture-a/app` and `ks-fixture-b/app`. Historical checks are labeled below.
+Live checks ran on 2026-12-13 in single-node arm64 `k3d-uds` with Kubernetes v1.37.2+k3s1, UDS Core v1.16.0 and Istio ambient 1.32.0. They used disposable application packages `ks-fixture-a/app` and `ks-fixture-b/app`. These live cluster checks predate v0.0.1.
 
 | Evidence | Scenario | Result |
 | --- | --- | --- |
@@ -75,7 +101,9 @@ Live checks ran on 2026-12-13 in single-node arm64 `k3d-uds` with Kubernetes v1.
 | Live | Demo rollout | Two successive demos rolled out distinct images and pods. The selected kube context stayed the same. |
 | Earlier live smoke | CLI dependency | With Go absent from `PATH`, the CLI reached the Admin Gateway and received 401 with an invalid credential. |
 | Static | Maru tasks | Task listing and quarantine/release dry-runs passed. |
+| Hosted CI | Main branch checks | Checks passed for commit `73a1eac`. [GitHub Actions CI](https://github.com/slaskawi/uds-quarantine/actions/runs/49150235143) |
+| Release | v0.0.1 artifacts | Anonymous GHCR pulls succeeded for both Zarf packages and the digest-pinned Helm chart. Anonymous manifest inspection confirmed the linux/amd64 and linux/arm64 image index. Both unsigned Zarf release archives passed checksum, package inspection, and custom-domain render checks. [Release workflow](https://github.com/slaskawi/uds-quarantine/actions/runs/49150689772) |
 
-Packet tests used in-cluster fixture paths. External Internet egress and Tenant Gateway ingress were outside their scope. Standalone TCP keep-alive probes, HTTP keep-alive reuse, WebSockets, long-running downloads or streams, UDP, SCTP, host-network traffic, multi-node clusters, and other providers were untested. Authenticated CLI mutation, amd64 runtime, hosted GitHub Actions execution, and release publication were also untested. Kubernetes host, loopback and protocol limitations still apply.
+Packet tests used in-cluster fixture paths. External Internet egress and Tenant Gateway ingress were outside their scope. Standalone TCP keep-alive probes, HTTP keep-alive reuse, WebSockets, long-running downloads or streams, UDP, SCTP, host-network traffic, multi-node clusters, and other providers were untested. Authenticated CLI mutation, amd64 runtime, and deployment of v0.0.1 to a cluster were also untested. Kubernetes host, loopback and protocol limitations still apply.
 
 [Architecture and security](docs/architecture.md) · [Configuration and operations](docs/operations.md)
