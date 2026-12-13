@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { listPackages, setQuarantine, type PackageRow } from '$lib/api'
+  import { listPackages, setQuarantine, singleRefresh, validReason, type PackageRow } from '$lib/api'
   import '../style.css'
 
   let rows = $state<PackageRow[]>([])
@@ -10,38 +10,33 @@
   let actionError = $state('')
   let selection = $state<{ row: PackageRow; on: boolean }>()
   let reason = $state('')
-  let refreshID = 0
-
-  async function refresh() {
-    const id = ++refreshID
+  const refresh = singleRefresh(async () => {
     try {
-      const current = await listPackages()
-      if (id !== refreshID) return
-      rows = current
+      rows = await listPackages()
       loadError = ''
     } catch (error) {
-      if (id === refreshID) loadError = error instanceof Error ? error.message : 'Package status unavailable.'
+      loadError = error instanceof Error ? error.message : 'Package status unavailable.'
     } finally {
-      if (id === refreshID) loading = false
+      loading = false
     }
-  }
+  })
 
   onMount(() => {
     void refresh()
-    const timer = setInterval(refresh, 4000)
+    const timer = setInterval(() => { if (!saving) void refresh() }, 4000)
     return () => clearInterval(timer)
   })
 
   async function submit(event: SubmitEvent) {
     event.preventDefault()
-    if (!selection || saving) return
+    if (!selection || saving || !validReason(reason)) return
     saving = true
     actionError = ''
     try {
-      await setQuarantine(selection.row, selection.on, reason.trim())
+      await setQuarantine(selection.row, selection.on, reason)
       selection = undefined
       reason = ''
-      await refresh()
+      await refresh(true)
     } catch (error) {
       actionError = error instanceof Error ? error.message : 'Request failed.'
     } finally {
@@ -113,10 +108,11 @@
       <label for="reason">
         {selection.on ? 'Quarantine' : 'Unquarantine'} {selection.row.namespace}/{selection.row.package}
       </label>
-      <input id="reason" placeholder="Reason" aria-label="Reason" bind:value={reason} required maxlength="256" />
+      <input id="reason" placeholder="Reason" aria-label="Reason" bind:value={reason} required />
+      {#if [...reason].length > 256}<p role="status" class="text-rose-300">Use 256 characters or fewer.</p>{/if}
       {#if actionError}<p role="alert" class="text-rose-300">{actionError}</p>{/if}
       <div class="flex gap-2">
-        <button type="submit" class="border-sky-500 bg-sky-950" disabled={saving || !reason.trim()}>Confirm</button>
+        <button type="submit" class="border-sky-500 bg-sky-950" disabled={saving || !validReason(reason)}>Confirm</button>
         <button type="button" disabled={saving} onclick={() => (selection = undefined)}>Cancel</button>
       </div>
     </form>

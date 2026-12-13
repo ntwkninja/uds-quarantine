@@ -3,6 +3,9 @@ image: uds-killswitch:0.1.0
 # Empty discovers applications. Set exact namespace/package entries to narrow the scope.
 eligiblePackages: []
 
+# Target port used by the cluster Kubernetes API endpoint.
+kubeAPIPort: 6443
+
 admin:
   enabled: true
   host: killswitch

@@ -2,13 +2,10 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -48,36 +45,6 @@ func httpsURL(value string) (*url.URL, error) {
 		return nil, errors.New("expected an HTTPS URL without credentials, query, or fragment")
 	}
 	return u, nil
-}
-
-func oidcVerifier(ctx context.Context, issuer *url.URL, audience string) *oidc.IDTokenVerifier {
-	certs, err := x509.SystemCertPool()
-	if err != nil {
-		certs = x509.NewCertPool()
-	}
-	if file := os.Getenv("OIDC_CA_FILE"); file != "" {
-		raw, err := os.ReadFile(file)
-		if !errors.Is(err, os.ErrNotExist) && (err != nil || !certs.AppendCertsFromPEM(raw)) {
-			slog.Error("read OIDC CA bundle", "error", err)
-			return nil
-		}
-	}
-	transport := &http.Transport{
-		TLSClientConfig: &tls.Config{RootCAs: certs, MinVersion: tls.VersionTLS12},
-	}
-	if address := os.Getenv("OIDC_DIAL_ADDRESS"); address != "" {
-		dialer := &net.Dialer{Timeout: 5 * time.Second}
-		transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, address)
-		}
-	}
-	client := &http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}}
-	keys := oidc.NewRemoteKeySet(oidc.ClientContext(ctx, client), issuer.String()+"/protocol/openid-connect/certs")
-	return oidc.NewVerifier(issuer.String(), keys, &oidc.Config{
-		ClientID: audience, SupportedSigningAlgs: []string{oidc.RS256},
-	})
 }
 
 func run(ctx context.Context, args []string) error {
@@ -122,10 +89,10 @@ func run(ctx context.Context, args []string) error {
 		return fmt.Errorf("OIDC_ISSUER: %w", err)
 	}
 	audience := get("OIDC_CLIENT_ID", "uds-killswitch")
-	verifier := oidcVerifier(ctx, issuer, audience)
-	if verifier == nil {
-		return errors.New("unable to configure OIDC verification")
-	}
+	keys := admin.NewKeySet(issuer.String()+"/protocol/openid-connect/certs", os.Getenv("OIDC_CA_FILE"), os.Getenv("OIDC_DIAL_ADDRESS"))
+	verifier := oidc.NewVerifier(issuer.String(), keys, &oidc.Config{
+		ClientID: audience, SupportedSigningAlgs: []string{oidc.RS256},
+	})
 
 	namespace := os.Getenv("POD_NAMESPACE")
 	if namespace == "" {

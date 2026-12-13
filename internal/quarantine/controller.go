@@ -101,7 +101,7 @@ func (c *Controller) Run(ctx context.Context) error {
 		err := c.sync(op, key)
 		cancel()
 		switch {
-		case errors.Is(err, errAdmissionPending):
+		case err == errAdmissionPending:
 			queue.Forget(key)
 			queue.AddAfter(key, time.Second)
 		case err != nil:
@@ -116,8 +116,10 @@ func (c *Controller) Run(ctx context.Context) error {
 }
 
 func (c *Controller) sync(ctx context.Context, key string) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+	if err := c.lock(ctx); err != nil {
+		return err
+	}
+	defer c.unlock()
 
 	state, err := c.States().Get(ctx, key, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -136,7 +138,7 @@ func (c *Controller) sync(ctx context.Context, key string) error {
 	phase, err := c.reconcile(ctx, state.GetUID(), spec)
 	next := Status{ObservedGeneration: state.GetGeneration(), Phase: phase}
 	switch {
-	case errors.Is(err, errAdmissionPending):
+	case err == errAdmissionPending:
 		next.Phase, next.Message = "Pending", "Waiting for native admission"
 	case err != nil:
 		next.Phase, next.Message = "Error", "Policy reconciliation failed. See operator logs."
@@ -182,10 +184,14 @@ func (c *Controller) reconcile(ctx context.Context, owner types.UID, spec Spec) 
 		if identityErr != nil && (marker == "" || protectedOwner(ns.Labels)) {
 			return "", identityErr
 		}
-		if err := ensureGuard(ctx, policies, owner); err != nil {
-			return "", err
-		}
 		if marker == "" {
+			existing, err := policies.Get(ctx, GuardName, metav1.GetOptions{})
+			if err == nil && !ownedGuard(existing, owner, spec.NamespaceUID) {
+				return "", ErrConflict
+			}
+			if err != nil && !apierrors.IsNotFound(err) {
+				return "", err
+			}
 			if err := c.changeMarker(ctx, ns, string(owner)); err != nil {
 				return "", err
 			}
@@ -193,23 +199,35 @@ func (c *Controller) reconcile(ctx context.Context, owner types.UID, spec Spec) 
 		if err := checkAdmission(ctx, policies, owner, true); err != nil {
 			return "", err
 		}
+		failures := ensureGuard(ctx, policies, owner, spec.NamespaceUID, spec.Namespace)
 		list, err := policies.List(ctx, metav1.ListOptions{})
 		if err != nil {
-			return "", err
+			return "", errors.Join(failures, err)
 		}
+		var pending bool
 		for _, p := range list.Items {
-			if hasReserved(&p) && !suspended(&p, owner) {
-				return "", fmt.Errorf("NetworkPolicy %s has a conflicting reserved selector", p.Name)
+			if !allows(&p) || suspended(&p, owner) {
+				continue
 			}
-			if allows(&p) && !suspended(&p, owner) {
-				updated, err := policies.Update(ctx, &p, metav1.UpdateOptions{})
-				if err != nil {
-					return "", fmt.Errorf("suspend NetworkPolicy %s: %w", p.Name, err)
-				}
-				if !suspended(updated, owner) {
-					return "", errAdmissionPending
-				}
+			if hasReserved(&p) {
+				failures = errors.Join(failures, fmt.Errorf("NetworkPolicy %s has a conflicting reserved selector", p.Name))
+				continue
 			}
+			updated, err := policies.Update(ctx, &p, metav1.UpdateOptions{})
+			switch {
+			case apierrors.IsNotFound(err):
+				// Deleted policies no longer allow traffic.
+			case err != nil:
+				failures = errors.Join(failures, fmt.Errorf("suspend NetworkPolicy %s: %w", p.Name, err))
+			case !suspended(updated, owner):
+				pending = true
+			}
+		}
+		if failures != nil {
+			return "", failures
+		}
+		if pending {
+			return "", errAdmissionPending
 		}
 		return "Policies applied", identityErr
 	}
@@ -226,23 +244,32 @@ func (c *Controller) reconcile(ctx context.Context, owner types.UID, spec Spec) 
 	if err != nil {
 		return "", err
 	}
+	var failures error
+	var pending bool
 	for _, p := range list.Items {
 		if p.Name == GuardName {
-			if p.Annotations[Marker] != string(owner) {
+			if !ownedGuard(&p, owner, spec.NamespaceUID) {
 				return "", ErrConflict
 			}
 			continue
 		}
 		if suspended(&p, owner) {
-			stripSuspension(&p, owner)
+			// Admission removes the terms after field ownership is calculated.
 			updated, err := policies.Update(ctx, &p, metav1.UpdateOptions{})
-			if err != nil {
-				return "", fmt.Errorf("restore NetworkPolicy %s: %w", p.Name, err)
-			}
-			if suspended(updated, owner) {
-				return "", errAdmissionPending
+			switch {
+			case apierrors.IsNotFound(err):
+			case err != nil:
+				failures = errors.Join(failures, fmt.Errorf("restore NetworkPolicy %s: %w", p.Name, err))
+			case suspended(updated, owner):
+				pending = true
 			}
 		}
+	}
+	if failures != nil {
+		return "", failures
+	}
+	if pending {
+		return "", errAdmissionPending
 	}
 	for _, p := range list.Items {
 		if p.Name == GuardName {

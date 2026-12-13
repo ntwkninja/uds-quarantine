@@ -1,13 +1,18 @@
 package falco
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/slaskawi/uds-killswitch/internal/quarantine"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 func TestEventIdentity(t *testing.T) {
@@ -97,5 +102,44 @@ func TestLogClockDiagnostic(t *testing.T) {
 	const prefix = "2026-12-12T20:55:01Z "
 	if got := clockSkew([]byte(prefix + `{"source":"syscall","time":"2026-12-12T13:40:01Z"}`)); got != 7*time.Hour+15*time.Minute {
 		t.Fatalf("clock skew = %s", got)
+	}
+}
+
+func TestFailedEventCanReplayWithinFreshnessWindow(t *testing.T) {
+	published := time.Now().Add(-time.Second)
+	record := published.Format(time.RFC3339Nano) +
+		` {"time":"2026-12-12T13:40:01Z","source":"syscall","priority":"Notice","rule":"Test",
+		"output_fields":{"k8s.ns.name":"fixture","k8s.pod.name":"web","container.id":"1234567890ab"}}`
+	record = strings.ReplaceAll(record, "\n", "") + "\n"
+	filter, err := NewFilter("debug", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, transient := range []error{
+		identityReadError(apierrors.NewServiceUnavailable("pod lookup unavailable")),
+		apierrors.NewServiceUnavailable("state write unavailable"),
+	} {
+		calls := 0
+		handle := func(_ context.Context, e event) error {
+			calls++
+			if !e.PublishedAt.Equal(published) {
+				t.Fatal("replay changed the event publication timestamp")
+			}
+			if calls == 1 {
+				return transient
+			}
+			return nil
+		}
+		since := published.Add(-time.Second)
+		if err := readEvents(context.Background(), strings.NewReader(record), filter, since, handle); !errors.Is(err, transient) {
+			t.Fatalf("stream did not return retryable error: %v", err)
+		}
+		if err := readEvents(context.Background(), strings.NewReader(record), filter, since, handle); err != nil || calls != 2 {
+			t.Fatalf("replayed stream = %v, handled %d times", err, calls)
+		}
+	}
+	missing := apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "missing")
+	if !errors.Is(identityReadError(missing), quarantine.ErrTarget) {
+		t.Fatal("missing pod was treated as a retryable failure")
 	}
 }

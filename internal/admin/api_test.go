@@ -29,7 +29,9 @@ func TestAdminBoundary(t *testing.T) {
 	const origin = "https://killswitch.admin.uds.dev"
 	const issuer = "https://sso.uds.dev/realms/uds"
 	const audience = "uds-killswitch"
-	const body = `{"namespaceUID":"ns-uid","packageUID":"pkg-uid","quarantine":true,"reason":"Test alert"}`
+	const body = `{"namespaceUID":"ns-uid","packageUID":"pkg-uid","quarantine":true,"revision":{"uid":"","generation":0},"reason":"Test alert"}`
+	validReason := strings.Repeat("🟢", 256)
+	escapedReason := strings.Repeat(`\ud83d\udfe2`, 256)
 	ctx := context.Background()
 	pkg := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "uds.dev/v1alpha1", "kind": "Package",
@@ -91,9 +93,11 @@ func TestAdminBoundary(t *testing.T) {
 		{"form post", adminToken, origin, body, "text/plain", 415},
 		{"unknown field", adminToken, origin, strings.Replace(body, `"reason"`, `"selector"`, 1), "application/json", 400},
 		{"multiple JSON documents", adminToken, origin, body + "{}", "application/json", 400},
-		{"oversized body", adminToken, origin, strings.Repeat(" ", 2100) + body, "application/json", 400},
+		{"oversized body", adminToken, origin, strings.Repeat(" ", 4200) + body, "application/json", 400},
 		{"stale package", adminToken, origin, strings.Replace(body, "pkg-uid", "old-uid", 1), "application/json", 409},
-		{"valid request", adminToken, origin, body, "application/json", 202},
+		{"stale revision", adminToken, origin, strings.Replace(body, `"uid":"","generation":0`, `"uid":"previous-incident","generation":1`, 1), "application/json", 409},
+		{"too many code points", adminToken, origin, strings.Replace(body, "Test alert", validReason+"🟢", 1), "application/json", 400},
+		{"valid Unicode reason", adminToken, origin, strings.Replace(body, "Test alert", escapedReason, 1), "application/json", 202},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPut, origin+"/api/packages/fixture/app", strings.NewReader(tc.payload))
@@ -117,7 +121,7 @@ func TestAdminBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	spec, _, err := quarantine.Decode(state)
-	if err != nil || !spec.Quarantine || spec.Reason != "Test alert" {
+	if err != nil || !spec.Quarantine || spec.Reason != validReason {
 		t.Fatalf("unexpected stored intent: %+v, %v", spec, err)
 	}
 

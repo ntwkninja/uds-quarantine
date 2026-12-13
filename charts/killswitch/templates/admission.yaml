@@ -96,7 +96,7 @@ spec:
       - apiGroups: [""]
         apiVersions: ["v1"]
         operations: ["CREATE", "UPDATE"]
-        resources: ["namespaces"]
+        resources: ["namespaces", "namespaces/status", "namespaces/finalize"]
         scope: Cluster
   variables:
     - name: key
@@ -109,11 +109,25 @@ spec:
       expression: >
         oldObject != null && has(oldObject.metadata.labels) && variables.key in oldObject.metadata.labels
         ? [oldObject.metadata.labels[variables.key]] : []
+    - name: labels
+      expression: 'has(object.metadata.labels) ? object.metadata.labels : {}'
+    - name: oldLabels
+      expression: 'oldObject != null && has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}'
   validations:
     - expression: >
         variables.marker == variables.previous ||
         request.userInfo.username == '{{ include "killswitch.serviceAccount" . }}'
       message: the quarantine namespace marker is owned by uds-killswitch
+    - expression: >
+        request.userInfo.username != '{{ include "killswitch.serviceAccount" . }}' ||
+        (request.operation == 'UPDATE' && (!has(request.subResource) || request.subResource == '') &&
+         variables.labels.filter(k, k != variables.key).all(k, k in variables.oldLabels && variables.labels[k] == variables.oldLabels[k]) &&
+         variables.oldLabels.filter(k, k != variables.key).all(k, k in variables.labels) &&
+         object.spec == oldObject.spec && object.status == oldObject.status &&
+         object.metadata.?annotations == oldObject.metadata.?annotations &&
+         object.metadata.?ownerReferences == oldObject.metadata.?ownerReferences &&
+         object.metadata.?finalizers == oldObject.metadata.?finalizers)
+      message: uds-killswitch may only update the namespace quarantine label
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -153,21 +167,66 @@ spec:
       expression: >
         oldObject != null && has(oldObject.spec.podSelector.matchExpressions)
         ? oldObject.spec.podSelector.matchExpressions.filter(e, e.key == variables.key) : []
+    - name: owner
+      expression: "variables.marker ? namespaceObject.metadata.labels['killswitch.uds.dev/quarantine'] : ''"
+    - name: canonical
+      expression: >
+        variables.reserved.size() == 2 &&
+        variables.reserved.all(e, has(e.values) && e.values.size() == 1 && e.values == variables.reserved[0].values) &&
+        variables.reserved.exists(e, e.operator == 'In') && variables.reserved.exists(e, e.operator == 'NotIn')
+    - name: actor
+      expression: "request.userInfo.username == '{{ include "killswitch.serviceAccount" . }}'"
+    - name: dry
+      expression: 'has(request.dryRun) && request.dryRun'
   validations:
     - expression: >
         variables.name != 'uds-killswitch-deny' ||
-        request.userInfo.username == '{{ include "killswitch.serviceAccount" . }}' ||
-        (request.operation == 'DELETE' && namespaceObject != null && has(namespaceObject.metadata.deletionTimestamp))
+        (request.operation == 'DELETE' && namespaceObject != null &&
+          (has(namespaceObject.metadata.deletionTimestamp) ||
+           (has(oldObject.metadata.annotations) && 'killswitch.uds.dev/namespace-uid' in oldObject.metadata.annotations &&
+            oldObject.metadata.annotations['killswitch.uds.dev/namespace-uid'] != dyn(namespaceObject.metadata).uid))) ||
+        (variables.actor && (request.operation == 'DELETE'
+          ? (namespaceObject != null && has(oldObject.metadata.annotations) &&
+             'killswitch.uds.dev/quarantine' in oldObject.metadata.annotations &&
+             (!('killswitch.uds.dev/namespace-uid' in oldObject.metadata.annotations) ||
+              oldObject.metadata.annotations['killswitch.uds.dev/namespace-uid'] == dyn(namespaceObject.metadata).uid))
+          : (variables.marker && has(object.metadata.annotations) &&
+             'killswitch.uds.dev/namespace-uid' in object.metadata.annotations &&
+             object.metadata.annotations['killswitch.uds.dev/namespace-uid'] == dyn(namespaceObject.metadata).uid &&
+             has(object.metadata.ownerReferences) && object.metadata.ownerReferences.size() == 1 &&
+             object.metadata.ownerReferences.all(o, o.apiVersion == 'v1' && o.kind == 'Namespace' &&
+               o.name == namespaceObject.metadata.name && o.uid == dyn(namespaceObject.metadata).uid) &&
+             'killswitch.uds.dev/quarantine' in object.metadata.annotations &&
+             object.metadata.annotations['killswitch.uds.dev/quarantine'] == variables.owner &&
+             (!has(object.spec.ingress) || object.spec.ingress.size() == 0) &&
+             (!has(object.spec.egress) || object.spec.egress.size() == 0) &&
+             (!has(object.spec.podSelector.matchLabels) || object.spec.podSelector.matchLabels.size() == 0) &&
+             (!has(object.spec.podSelector.matchExpressions) || object.spec.podSelector.matchExpressions.size() == 0) &&
+             object.spec.policyTypes.size() == 2 && 'Ingress' in object.spec.policyTypes && 'Egress' in object.spec.policyTypes)))
       message: the deny NetworkPolicy is owned by uds-killswitch
     - expression: >
         request.operation != 'UPDATE' || !variables.marker || variables.previous.size() == 0 ||
-        variables.previous.all(e, has(e.values) &&
-          e.values == [namespaceObject.metadata.labels['killswitch.uds.dev/quarantine']])
+        variables.previous.all(e, has(e.values) && e.values == [variables.owner])
       message: existing NetworkPolicy uses the reserved suspension selector
     - expression: >
-        variables.reserved.size() == 0 || variables.marker || variables.reserved == variables.previous ||
-        request.userInfo.username == '{{ include "killswitch.serviceAccount" . }}'
+        variables.reserved.size() == 0 || (variables.canonical &&
+          (variables.marker ? variables.reserved[0].values == [variables.owner] : variables.reserved == variables.previous))
       message: the suspension selector is owned by uds-killswitch
+    - expression: >
+        !variables.actor || variables.name == 'uds-killswitch-deny' ||
+        (request.operation == 'CREATE' && variables.dry) ||
+        (request.operation == 'UPDATE' &&
+         (variables.marker ? variables.canonical : variables.previous.size() == 2 && variables.reserved.size() == 0) &&
+         object.spec.?ingress == oldObject.spec.?ingress && object.spec.?egress == oldObject.spec.?egress &&
+         object.spec.?policyTypes == oldObject.spec.?policyTypes &&
+         object.spec.podSelector.?matchLabels == oldObject.spec.podSelector.?matchLabels &&
+         (has(object.spec.podSelector.matchExpressions) ? object.spec.podSelector.matchExpressions.filter(e, e.key != variables.key) : []) ==
+         (has(oldObject.spec.podSelector.matchExpressions) ? oldObject.spec.podSelector.matchExpressions.filter(e, e.key != variables.key) : []) &&
+         object.metadata.?labels == oldObject.metadata.?labels &&
+         object.metadata.?annotations == oldObject.metadata.?annotations &&
+         object.metadata.?ownerReferences == oldObject.metadata.?ownerReferences &&
+         object.metadata.?finalizers == oldObject.metadata.?finalizers)
+      message: uds-killswitch may only change NetworkPolicy suspension selectors
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -176,3 +235,44 @@ metadata:
 spec:
   policyName: uds-killswitch-protect-policy
   validationActions: [Deny]
+
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: uds-killswitch-restore-selector
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: killswitch.uds.dev/quarantine
+          operator: DoesNotExist
+    resourceRules:
+      - apiGroups: ["networking.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["networkpolicies"]
+        scope: Namespaced
+  matchConditions:
+    - name: restore-by-controller
+      expression: >
+        request.userInfo.username == '{{ include "killswitch.serviceAccount" . }}' &&
+        has(oldObject.spec.podSelector.matchExpressions) &&
+        oldObject.spec.podSelector.matchExpressions.exists(e, e.key == 'killswitch.uds.dev/suspended')
+  mutations:
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: >
+          [JSONPatch{op: "add", path: "/spec/podSelector/matchExpressions", value:
+            object.spec.podSelector.matchExpressions.filter(e, e.key != 'killswitch.uds.dev/suspended')
+              .map(e, Object.spec.podSelector.matchExpressions{key: e.key, operator: e.operator,
+                values: has(e.values) ? e.values : []})}]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: uds-killswitch-restore-selector
+spec:
+  policyName: uds-killswitch-restore-selector

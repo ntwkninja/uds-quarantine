@@ -14,7 +14,7 @@ spec:
         selector:
           app: uds-killswitch
         remoteGenerated: KubeAPI
-        port: 6443
+        port: {{ .Values.kubeAPIPort }}
         description: Kubernetes API access
       {{- if .Values.admin.enabled }}
       - direction: Egress

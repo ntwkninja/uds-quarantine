@@ -2,9 +2,11 @@ module github.com/slaskawi/uds-killswitch
 
 go 1.26.0
 
+toolchain go1.27.5
+
 require (
 	github.com/coreos/go-oidc/v3 v3.21.0
-	github.com/go-jose/go-jose/v4 v4.1.4
+	github.com/go-jose/go-jose/v4 v4.1.6
 	gopkg.in/yaml.v3 v3.0.1
 	k8s.io/api v0.37.2
 	k8s.io/apimachinery v0.37.2

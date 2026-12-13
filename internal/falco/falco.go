@@ -16,6 +16,7 @@ import (
 	"github.com/slaskawi/uds-killswitch/internal/quarantine"
 	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
@@ -301,6 +302,12 @@ func (s Source) readStream(ctx context.Context, source corev1.Pod, store *quaran
 		return err
 	}
 	defer func() { _ = stream.Close() }()
+	return readEvents(ctx, stream, filter, since, func(op context.Context, e event) error {
+		return s.handle(op, source, store, e)
+	})
+}
+
+func readEvents(ctx context.Context, stream io.Reader, filter Filter, since time.Time, handle func(context.Context, event) error) error {
 	reader := bufio.NewReaderSize(stream, 32<<10)
 	for {
 		line, readErr := reader.ReadSlice('\n')
@@ -310,11 +317,12 @@ func (s Source) readStream(ctx context.Context, source corev1.Pod, store *quaran
 				_, readErr = reader.ReadSlice('\n')
 			}
 		} else if e, ok := parse(line, filter, since, time.Now()); ok {
-			op, cancel := context.WithTimeout(ctx, 10*time.Second)
-			err := s.handle(op, source, store, e)
+			op, cancel := context.WithDeadline(ctx, minTime(e.PublishedAt.Add(maxAge), time.Now().Add(10*time.Second)))
+			err := handle(op, e)
 			cancel()
-			if err != nil && !errors.Is(err, quarantine.ErrTarget) {
-				slog.Warn("Falco event could not request quarantine")
+			if err != nil && !errors.Is(err, quarantine.ErrTarget) && !errors.Is(err, quarantine.ErrConflict) {
+				// Reconnect promptly so SinceTime replays the failed record.
+				return err
 			}
 		}
 		if readErr != nil {
@@ -333,18 +341,41 @@ func (s Source) handle(ctx context.Context, source corev1.Pod, store *quarantine
 		return err
 	}
 	currentSource, err := s.Kube.CoreV1().Pods(s.Namespace).Get(ctx, source.Name, metav1.GetOptions{})
-	if err != nil || currentSource.UID != source.UID || currentSource.DeletionTimestamp != nil ||
+	if err != nil {
+		return identityReadError(err)
+	}
+	if currentSource.UID != source.UID || currentSource.DeletionTimestamp != nil ||
 		currentSource.Spec.NodeName != source.Spec.NodeName {
 		return quarantine.ErrTarget
 	}
 	ds, err := s.Kube.AppsV1().DaemonSets(s.Namespace).Get(ctx, s.DaemonSet, metav1.GetOptions{})
-	if err != nil || !metav1.IsControlledBy(currentSource, ds) || !metav1.IsControlledBy(&source, ds) ||
+	if err != nil {
+		return identityReadError(err)
+	}
+	if !metav1.IsControlledBy(currentSource, ds) || !metav1.IsControlledBy(&source, ds) ||
 		currentSource.CreationTimestamp.After(e.PublishedAt) {
 		return quarantine.ErrTarget
 	}
 	pod, err := s.Kube.CoreV1().Pods(namespace).Get(ctx, podName, metav1.GetOptions{})
-	if err != nil || !matchesPod(e, pod, source.Spec.NodeName) || time.Since(e.PublishedAt) > maxAge {
+	if err != nil {
+		return identityReadError(err)
+	}
+	if !matchesPod(e, pod, source.Spec.NodeName) || time.Since(e.PublishedAt) > maxAge {
 		return quarantine.ErrTarget
 	}
-	return store.Request(ctx, target, true, fmt.Sprintf("Falco: %s", e.Rule), e.PublishedAt)
+	return store.Request(ctx, target, true, fmt.Sprintf("Falco: %s", e.Rule), e.PublishedAt, nil)
+}
+
+func identityReadError(err error) error {
+	if apierrors.IsNotFound(err) {
+		return quarantine.ErrTarget
+	}
+	return err
+}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
 }

@@ -16,12 +16,13 @@ import (
 )
 
 const (
-	Marker      = "killswitch.uds.dev/quarantine"
-	SelectorKey = "killswitch.uds.dev/suspended"
-	GuardName   = "uds-killswitch-deny"
-	probePrefix = "uds-killswitch-probe-"
-	probeName   = "uds-killswitch-validation-probe"
-	probeDenial = "ValidatingAdmissionPolicy 'uds-killswitch-deny-allows' with binding 'uds-killswitch-deny-allows' denied request: quarantine requires suspended NetworkPolicy allows"
+	NamespaceUIDAnnotation = "killswitch.uds.dev/namespace-uid"
+	Marker                 = "killswitch.uds.dev/quarantine"
+	SelectorKey            = "killswitch.uds.dev/suspended"
+	GuardName              = "uds-killswitch-deny"
+	probePrefix            = "uds-killswitch-probe-"
+	probeName              = "uds-killswitch-validation-probe"
+	probeDenial            = "ValidatingAdmissionPolicy 'uds-killswitch-deny-allows' with binding 'uds-killswitch-deny-allows' denied request: quarantine requires suspended NetworkPolicy allows"
 )
 
 var errAdmissionPending = errors.New("waiting for admission policy to observe the namespace")
@@ -31,14 +32,22 @@ func allows(p *networkingv1.NetworkPolicy) bool {
 }
 
 func suspended(p *networkingv1.NetworkPolicy, owner types.UID) bool {
-	var in, notIn bool
+	var in, notIn, total int
 	for _, expr := range p.Spec.PodSelector.MatchExpressions {
-		if expr.Key == SelectorKey && slices.Equal(expr.Values, []string{string(owner)}) {
-			in = in || expr.Operator == metav1.LabelSelectorOpIn
-			notIn = notIn || expr.Operator == metav1.LabelSelectorOpNotIn
+		if expr.Key != SelectorKey {
+			continue
+		}
+		total++
+		if slices.Equal(expr.Values, []string{string(owner)}) {
+			switch expr.Operator {
+			case metav1.LabelSelectorOpIn:
+				in++
+			case metav1.LabelSelectorOpNotIn:
+				notIn++
+			}
 		}
 	}
-	return in && notIn
+	return total == 2 && in == 1 && notIn == 1
 }
 
 func hasReserved(p *networkingv1.NetworkPolicy) bool {
@@ -47,25 +56,26 @@ func hasReserved(p *networkingv1.NetworkPolicy) bool {
 	})
 }
 
-func stripSuspension(p *networkingv1.NetworkPolicy, owner types.UID) {
-	exprs := p.Spec.PodSelector.MatchExpressions
-	p.Spec.PodSelector.MatchExpressions = slices.DeleteFunc(exprs, func(expr metav1.LabelSelectorRequirement) bool {
-		return expr.Key == SelectorKey && slices.Equal(expr.Values, []string{string(owner)}) &&
-			(expr.Operator == metav1.LabelSelectorOpIn || expr.Operator == metav1.LabelSelectorOpNotIn)
-	})
-}
-
-func guard(owner types.UID) *networkingv1.NetworkPolicy {
+func guard(owner, namespaceUID types.UID, namespace string) *networkingv1.NetworkPolicy {
 	return &networkingv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: GuardName, Annotations: map[string]string{Marker: string(owner)}},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            GuardName,
+			Annotations:     map[string]string{Marker: string(owner), NamespaceUIDAnnotation: string(namespaceUID)},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Namespace", Name: namespace, UID: namespaceUID}},
+		},
 		Spec: networkingv1.NetworkPolicySpec{PolicyTypes: []networkingv1.PolicyType{
 			networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress,
 		}},
 	}
 }
 
-func ensureGuard(ctx context.Context, policies networkingclient.NetworkPolicyInterface, owner types.UID) error {
-	want := guard(owner)
+func ownedGuard(p *networkingv1.NetworkPolicy, owner, namespaceUID types.UID) bool {
+	bound := p.Annotations[NamespaceUIDAnnotation]
+	return p.Annotations[Marker] == string(owner) && (bound == "" || bound == string(namespaceUID))
+}
+
+func ensureGuard(ctx context.Context, policies networkingclient.NetworkPolicyInterface, owner, namespaceUID types.UID, namespace string) error {
+	want := guard(owner, namespaceUID, namespace)
 	existing, err := policies.Get(ctx, GuardName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		_, err = policies.Create(ctx, want, metav1.CreateOptions{})
@@ -74,13 +84,16 @@ func ensureGuard(ctx context.Context, policies networkingclient.NetworkPolicyInt
 	if err != nil {
 		return err
 	}
-	if existing.Annotations[Marker] != string(owner) {
+	if !ownedGuard(existing, owner, namespaceUID) {
 		return errors.New("deny policy name is already in use")
 	}
-	if apiequality.Semantic.DeepEqual(existing.Spec, want.Spec) {
+	if existing.Annotations[NamespaceUIDAnnotation] == string(namespaceUID) && apiequality.Semantic.DeepEqual(existing.Spec, want.Spec) &&
+		apiequality.Semantic.DeepEqual(existing.OwnerReferences, want.OwnerReferences) {
 		return nil
 	}
 	existing.Spec = want.Spec
+	existing.OwnerReferences = want.OwnerReferences
+	existing.Annotations[NamespaceUIDAnnotation] = string(namespaceUID)
 	_, err = policies.Update(ctx, existing, metav1.UpdateOptions{})
 	return err
 }

@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -27,6 +29,7 @@ var (
 	Quarantines = schema.GroupVersionResource{Group: "killswitch.uds.dev", Version: "v1alpha1", Resource: "quarantines"}
 	ErrTarget   = errors.New("package is missing, ineligible, or its identity changed")
 	ErrConflict = errors.New("quarantine belongs to a previous package identity")
+	ErrRevision = errors.New("quarantine changed since it was loaded")
 )
 
 type Target struct {
@@ -49,18 +52,53 @@ type Status struct {
 	Message            string `json:"message,omitempty"`
 }
 
+type Revision struct {
+	UID        types.UID `json:"uid"`
+	Generation int64     `json:"generation"`
+}
+
+func revisionOf(state *unstructured.Unstructured) Revision {
+	return Revision{UID: state.GetUID(), Generation: state.GetGeneration()}
+}
+
+type ManualDecision struct {
+	Revision Revision
+	Issuer   string
+	Subject  string
+}
+
 type Row struct {
 	Spec
 	Status
+	Revision Revision `json:"revision"`
 }
 
 type Store struct {
-	writeMu        sync.Mutex
+	initWrite      sync.Once
+	writeGate      chan struct{}
 	Kube           kubernetes.Interface
 	Dynamic        dynamic.Interface
 	Namespace      string
 	FalcoNamespace string
 	Eligible       map[string]string
+}
+
+func (s *Store) lock(ctx context.Context) error {
+	s.initWrite.Do(func() { s.writeGate = make(chan struct{}, 1) })
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case s.writeGate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			s.unlock()
+			return err
+		}
+		return nil
+	}
+}
+
+func (s *Store) unlock() {
+	<-s.writeGate
 }
 
 func (s *Store) States() dynamic.ResourceInterface {
@@ -94,7 +132,7 @@ func ParseEligible(entries []string, self string) (map[string]string, error) {
 
 // A Package is eligible only when it is the sole Package in its namespace.
 func (s *Store) targetFor(ns *corev1.Namespace, pkg *unstructured.Unstructured) (Target, error) {
-	if s.protectedNamespace(ns.Name) || protectedOwner(ns.Labels) || protectedOwner(pkg.GetLabels()) ||
+	if s.protectedNamespace(ns.Name) || protectedOwner(ns.Labels) ||
 		ns.DeletionTimestamp != nil || pkg.GetDeletionTimestamp() != nil ||
 		(len(s.Eligible) != 0 && s.Eligible[ns.Name] != pkg.GetName()) {
 		return Target{}, ErrTarget
@@ -137,7 +175,13 @@ func (s *Store) Resolve(ctx context.Context, namespace, name string) (Target, er
 	return s.targetFor(ns, &packages.Items[0])
 }
 
-func (s *Store) Discover(ctx context.Context) ([]Target, error) {
+type NamespaceSnapshot struct {
+	UID    types.UID
+	Marker string
+	Target Target
+}
+
+func (s *Store) Discover(ctx context.Context) (map[string]NamespaceSnapshot, error) {
 	packages, err := s.Dynamic.Resource(Packages).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, err
@@ -156,20 +200,24 @@ func (s *Store) Discover(ctx context.Context) ([]Target, error) {
 			byNamespace[name] = pkg
 		}
 	}
-	var targets []Target
+	inventory := make(map[string]NamespaceSnapshot, len(namespaces.Items))
 	for i := range namespaces.Items {
 		ns := &namespaces.Items[i]
-		if pkg := byNamespace[ns.Name]; pkg != nil {
-			if target, err := s.targetFor(ns, pkg); err == nil {
-				targets = append(targets, target)
-			}
+		if ns.DeletionTimestamp != nil {
+			continue
 		}
+		entry := NamespaceSnapshot{UID: ns.UID, Marker: ns.Labels[Marker]}
+		if pkg := byNamespace[ns.Name]; pkg != nil {
+			entry.Target, _ = s.targetFor(ns, pkg)
+		}
+		inventory[ns.Name] = entry
 	}
-	return targets, nil
+	return inventory, nil
 }
 
 func ValidReason(reason string) bool {
-	return strings.TrimSpace(reason) != "" && len(reason) <= 256 && strings.IndexFunc(reason, unicode.IsControl) < 0
+	return strings.TrimSpace(reason) != "" && utf8.ValidString(reason) &&
+		utf8.RuneCountInString(reason) <= 256 && strings.IndexFunc(reason, unicode.IsControl) < 0
 }
 
 func Decode(state *unstructured.Unstructured) (Spec, Status, error) {
@@ -190,9 +238,13 @@ func Decode(state *unstructured.Unstructured) (Spec, Status, error) {
 
 // Request persists intent with a resource-version precondition. A Falco event
 // can only activate a state newer than its last committed manual decision.
-func (s *Store) Request(ctx context.Context, target Target, on bool, reason string, publicationTime time.Time) error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
+func (s *Store) Request(ctx context.Context, target Target, on bool, reason string, publicationTime time.Time, manual *ManualDecision) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := s.lock(ctx); err != nil {
+		return err
+	}
+	defer s.unlock()
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		ns, err := s.Kube.CoreV1().Namespaces().Get(ctx, target.Namespace, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) || (err == nil && (ns.UID != target.NamespaceUID || ns.DeletionTimestamp != nil)) {
@@ -206,6 +258,13 @@ func (s *Store) Request(ctx context.Context, target Target, on bool, reason stri
 		create := apierrors.IsNotFound(err)
 		if err != nil && !create {
 			return err
+		}
+		observed := Revision{}
+		if !create {
+			observed = revisionOf(state)
+		}
+		if manual != nil && manual.Revision != observed {
+			return ErrRevision
 		}
 		if create && !on {
 			return ErrTarget
@@ -258,14 +317,21 @@ func (s *Store) Request(ctx context.Context, target Target, on bool, reason stri
 				"metadata": map[string]any{"name": string(target.NamespaceUID), "namespace": s.Namespace},
 				"spec":     fields,
 			}}
-			_, err = s.States().Create(ctx, state, metav1.CreateOptions{})
+			name := state.GetName()
+			state, err = s.States().Create(ctx, state, metav1.CreateOptions{})
 			if apierrors.IsAlreadyExists(err) {
-				return apierrors.NewConflict(Quarantines.GroupResource(), state.GetName(), err)
+				return apierrors.NewConflict(Quarantines.GroupResource(), name, err)
 			}
-			return err
+		} else {
+			state.Object["spec"] = fields
+			state, err = s.States().Update(ctx, state, metav1.UpdateOptions{})
 		}
-		state.Object["spec"] = fields
-		_, err = s.States().Update(ctx, state, metav1.UpdateOptions{})
+		if err == nil && manual != nil {
+			slog.Info("admin quarantine decision", "issuer", manual.Issuer, "subject", manual.Subject,
+				"namespace", target.Namespace, "namespaceUID", target.NamespaceUID, "package", target.Package,
+				"packageUID", target.PackageUID, "stateUID", state.GetUID(), "generation", state.GetGeneration(),
+				"quarantine", on)
+		}
 		return err
 	})
 }

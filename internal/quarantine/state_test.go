@@ -3,6 +3,7 @@ package quarantine
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -42,18 +43,18 @@ func TestRequestIdentityAndReplay(t *testing.T) {
 	}
 	stale := target
 	stale.PackageUID = "previous"
-	if err := store.Request(ctx, stale, true, "stale", time.Time{}); !errors.Is(err, ErrTarget) {
+	if err := store.Request(ctx, stale, true, "stale", time.Time{}, nil); !errors.Is(err, ErrTarget) {
 		t.Fatalf("stale activation error = %v", err)
 	}
 
 	alertTime := time.Now().Add(-time.Second)
-	if err := store.Request(ctx, target, true, "Falco: test", alertTime); err != nil {
+	if err := store.Request(ctx, target, true, "Falco: test", alertTime, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Request(ctx, target, false, "reviewed", time.Time{}); err != nil {
+	if err := store.Request(ctx, target, false, "reviewed", time.Time{}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Request(ctx, target, true, "Falco: replay", alertTime); err != nil {
+	if err := store.Request(ctx, target, true, "Falco: replay", alertTime, nil); err != nil {
 		t.Fatal(err)
 	}
 	record, err := store.States().Get(ctx, string(target.NamespaceUID), metav1.GetOptions{})
@@ -64,7 +65,7 @@ func TestRequestIdentityAndReplay(t *testing.T) {
 	if err != nil || spec.Quarantine || spec.Reason != "reviewed" {
 		t.Fatalf("replayed alert changed intent: %+v, %v", spec, err)
 	}
-	if err := store.Request(ctx, stale, false, "stale release", time.Time{}); !errors.Is(err, ErrConflict) {
+	if err := store.Request(ctx, stale, false, "stale release", time.Time{}, nil); !errors.Is(err, ErrConflict) {
 		t.Fatalf("stale release error = %v", err)
 	}
 }
@@ -81,14 +82,14 @@ func TestRequestRetriesConflictAndRejectsMarkerCollision(t *testing.T) {
 	if _, err := kube.CoreV1().Namespaces().Update(ctx, ns, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Request(ctx, target, true, "test", time.Time{}); !errors.Is(err, ErrConflict) {
+	if err := store.Request(ctx, target, true, "test", time.Time{}, nil); !errors.Is(err, ErrConflict) {
 		t.Fatalf("marker collision error = %v", err)
 	}
 	ns.Labels = nil
 	if _, err := kube.CoreV1().Namespaces().Update(ctx, ns, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Request(ctx, target, true, "test", time.Time{}); err != nil {
+	if err := store.Request(ctx, target, true, "test", time.Time{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	calls := 0
@@ -100,7 +101,7 @@ func TestRequestRetriesConflictAndRejectsMarkerCollision(t *testing.T) {
 			}
 			return false, nil, nil
 		})
-	if err := store.Request(ctx, target, false, "test release", time.Time{}); err != nil || calls != 2 {
+	if err := store.Request(ctx, target, false, "test release", time.Time{}, nil); err != nil || calls != 2 {
 		t.Fatalf("expected release retry, attempts=%d err=%v", calls, err)
 	}
 }
@@ -108,7 +109,7 @@ func TestRequestRetriesConflictAndRejectsMarkerCollision(t *testing.T) {
 func TestReleaseRestoresOnlyOwnedSelector(t *testing.T) {
 	ctx := context.Background()
 	const owner = types.UID("state-uid")
-	ours := guard(owner)
+	ours := guard(owner, "namespace-uid", "fixture")
 	ours.Namespace, ours.UID = "fixture", "guard-uid"
 	app := &netv1.NetworkPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "fixture", UID: "policy-uid", Annotations: map[string]string{"other": "changed"}},
@@ -136,6 +137,15 @@ func TestReleaseRestoresOnlyOwnedSelector(t *testing.T) {
 		}
 		return false, nil, nil
 	})
+	store.Kube.(*kubefake.Clientset).PrependReactor("update", "networkpolicies", func(action ktesting.Action) (bool, runtime.Object, error) {
+		p := action.(ktesting.UpdateAction).GetObject().(*netv1.NetworkPolicy)
+		if suspended(p, owner) {
+			p.Spec.PodSelector.MatchExpressions = slices.DeleteFunc(p.Spec.PodSelector.MatchExpressions, func(expr metav1.LabelSelectorRequirement) bool {
+				return expr.Key == SelectorKey
+			})
+		}
+		return false, nil, nil
+	})
 	phase, err := c.reconcile(ctx, owner, Spec{Target: target})
 	if err != nil || phase != "Released" {
 		t.Fatalf("release = %q, %v", phase, err)
@@ -158,6 +168,65 @@ func TestReleaseRestoresOnlyOwnedSelector(t *testing.T) {
 	}
 }
 
+func TestActivationContinuesAfterPolicyFailure(t *testing.T) {
+	ctx := context.Background()
+	const owner = types.UID("state-uid")
+	allow := &netv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "allow-a", Namespace: "fixture"},
+		Spec:       netv1.NetworkPolicySpec{Ingress: []netv1.NetworkPolicyIngressRule{{}}},
+	}
+	other := allow.DeepCopy()
+	other.Name = "allow-b"
+	deny := &netv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: "deny", Namespace: "fixture"}}
+	deny.Spec.PodSelector.MatchExpressions = []metav1.LabelSelectorRequirement{
+		{Key: SelectorKey, Operator: metav1.LabelSelectorOpExists},
+	}
+	store, target := testStore(t, allow, other, deny)
+	kube := store.Kube.(*kubefake.Clientset)
+	terms := []metav1.LabelSelectorRequirement{
+		{Key: SelectorKey, Operator: metav1.LabelSelectorOpIn, Values: []string{string(owner)}},
+		{Key: SelectorKey, Operator: metav1.LabelSelectorOpNotIn, Values: []string{string(owner)}},
+	}
+	kube.PrependReactor("create", "networkpolicies", func(action ktesting.Action) (bool, runtime.Object, error) {
+		req := action.(ktesting.CreateActionImpl)
+		if len(req.GetCreateOptions().DryRun) == 0 {
+			return false, nil, nil
+		}
+		p := req.GetObject().(*netv1.NetworkPolicy).DeepCopy()
+		if p.Name == probeName {
+			err := apierrors.NewForbidden(netv1.Resource("networkpolicies"), p.Name, errors.New("quarantine probe"))
+			err.ErrStatus.Details.Causes = []metav1.StatusCause{{Message: probeDenial}}
+			return true, nil, err
+		}
+		p.Spec.PodSelector.MatchExpressions = terms
+		return true, p, nil
+	})
+	conflict := errors.New("simulated policy update failure")
+	kube.PrependReactor("update", "networkpolicies", func(action ktesting.Action) (bool, runtime.Object, error) {
+		p := action.(ktesting.UpdateAction).GetObject().(*netv1.NetworkPolicy)
+		if p.Name != other.Name {
+			return true, nil, conflict
+		}
+		p.Spec.PodSelector.MatchExpressions = terms
+		return false, nil, nil
+	})
+	controller := Controller{Store: store}
+	phase, err := controller.reconcile(ctx, owner, Spec{Target: target, Quarantine: true})
+	if !errors.Is(err, conflict) || phase == "Policies applied" {
+		t.Fatalf("activation = %q, %v", phase, err)
+	}
+	policies := store.Kube.NetworkingV1().NetworkPolicies(target.Namespace)
+	got, err := policies.Get(ctx, other.Name, metav1.GetOptions{})
+	if err != nil || !suspended(got, owner) {
+		t.Fatalf("the other allow was not suspended: %v", err)
+	}
+	got, err = policies.Get(ctx, deny.Name, metav1.GetOptions{})
+	if err != nil || !slices.EqualFunc(got.Spec.PodSelector.MatchExpressions, deny.Spec.PodSelector.MatchExpressions,
+		func(a, b metav1.LabelSelectorRequirement) bool { return a.Key == b.Key && a.Operator == b.Operator }) {
+		t.Fatalf("deny selector changed: %v", err)
+	}
+}
+
 func TestProtectedTargets(t *testing.T) {
 	for _, target := range []string{"falco/falco", "monitoring/monitoring", "istio-admin-gateway/test", "uds-killswitch/test", "uds-crds/test", "fixture/*"} {
 		if _, err := ParseEligible([]string{target}, "uds-killswitch"); err == nil {
@@ -173,7 +242,7 @@ func TestDiscoveryAndProtection(t *testing.T) {
 	ctx := context.Background()
 	store, wanted := testStore(t)
 	store.Eligible = nil
-	if targets, err := store.Discover(ctx); err != nil || len(targets) != 1 || targets[0] != wanted {
+	if targets, err := store.Discover(ctx); err != nil || targets[wanted.Namespace].Target != wanted {
 		t.Fatalf("discover = %+v, %v", targets, err)
 	}
 	if target, err := store.Resolve(ctx, wanted.Namespace, ""); err != nil || target != wanted {
@@ -190,11 +259,8 @@ func TestDiscoveryAndProtection(t *testing.T) {
 		if _, err := packages.Update(ctx, pkg, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := store.Resolve(ctx, wanted.Namespace, ""); !errors.Is(err, ErrTarget) {
-			t.Fatalf("resolve Core owner %s: %v", owner, err)
-		}
-		if targets, err := store.Discover(ctx); err != nil || len(targets) != 0 {
-			t.Fatalf("discovered Core owner %s: %+v, %v", owner, targets, err)
+		if got, err := store.Resolve(ctx, wanted.Namespace, ""); err != nil || got != wanted {
+			t.Fatalf("tenant Package owner label affected eligibility (%s): %+v, %v", owner, got, err)
 		}
 	}
 	pkg, err := packages.Get(ctx, wanted.Package, metav1.GetOptions{})
@@ -206,7 +272,7 @@ func TestDiscoveryAndProtection(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.Eligible = map[string]string{"different": "app"}
-	if targets, err := store.Discover(ctx); err != nil || len(targets) != 0 {
+	if targets, err := store.Discover(ctx); err != nil || targets[wanted.Namespace].Target != (Target{}) {
 		t.Fatalf("ignored narrowing: %+v, %v", targets, err)
 	}
 	store.Eligible = nil
@@ -220,5 +286,43 @@ func TestDiscoveryAndProtection(t *testing.T) {
 	}
 	if _, err := store.Resolve(ctx, wanted.Namespace, ""); !errors.Is(err, ErrTarget) {
 		t.Fatalf("resolve Core-owned namespace: %v", err)
+	}
+}
+
+func TestWriteWaitRespectsCancellation(t *testing.T) {
+	store, target := testStore(t)
+	if err := store.lock(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer store.unlock()
+	op, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := store.Request(op, target, true, "waiting request", time.Time{}, nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiting request returned %v", err)
+	}
+}
+
+func TestManualRevisionRejectsNewerIncident(t *testing.T) {
+	ctx := context.Background()
+	store, target := testStore(t)
+	if err := store.Request(ctx, target, true, "newer incident", time.Time{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.States().Get(ctx, string(target.NamespaceUID), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.SetUID("current")
+	state.SetGeneration(2)
+	if _, err := store.States().Update(ctx, state, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	old := &ManualDecision{Revision: Revision{UID: "current", Generation: 1}}
+	if err := store.Request(ctx, target, false, "stale release", time.Time{}, old); !errors.Is(err, ErrRevision) {
+		t.Fatalf("stale release returned %v", err)
+	}
+	current := &ManualDecision{Revision: Revision{UID: "current", Generation: 2}}
+	if err := store.Request(ctx, target, false, "current release", time.Time{}, current); err != nil {
+		t.Fatal(err)
 	}
 }
