@@ -1,7 +1,7 @@
 apiVersion: zarf.dev/v1beta1
 kind: ZarfPackageConfig
 metadata:
-  name: uds-killswitch
+  name: uds-quarantine
   description: NetworkPolicy quarantine for UDS application packages
   version: 0.1.0
 attachments:
@@ -10,17 +10,17 @@ attachments:
   operations: docs/operations.md
   security-audit: docs/security-audit.md
 values:
-  files: [charts/killswitch/values.yaml]
+  files: [charts/quarantine/values.yaml]
 components:
-  - name: uds-killswitch
+  - name: uds-quarantine
     images:
-      - name: localhost/uds-killswitch:0.1.0
+      - name: localhost/uds-quarantine:0.1.0
         source: daemon
     charts:
-      - name: uds-killswitch
+      - name: uds-quarantine
         local:
-          path: charts/killswitch
-        namespace: uds-killswitch
+          path: charts/quarantine
+        namespace: uds-quarantine
         values:
           - sourcePath: .admin
             targetPath: .admin

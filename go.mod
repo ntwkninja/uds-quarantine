@@ -1,4 +1,4 @@
-module github.com/slaskawi/uds-killswitch
+module github.com/slaskawi/uds-quarantine
 
 go 1.26.0
 

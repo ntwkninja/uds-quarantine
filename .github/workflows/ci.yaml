@@ -30,9 +30,9 @@ jobs:
       - run: uds run lint --no-progress
       - name: Validate packaging and task syntax
         run: |
-          bash -n killswitch scripts/tasks scripts/test-live
-          uds zarf tools helm lint charts/killswitch --kube-version 1.37.2
-          uds zarf tools helm template uds-killswitch charts/killswitch --kube-version 1.37.2 --include-crds > /dev/null
+          bash -n quarantine scripts/tasks scripts/test-live
+          uds zarf tools helm lint charts/quarantine --kube-version 1.37.2
+          uds zarf tools helm template uds-quarantine charts/quarantine --kube-version 1.37.2 --include-crds > /dev/null
           uds zarf dev lint .
           uds run --list
-          uds run killswitch --set MODE=on --set TARGET=fixture/app --dry-run
+          uds run quarantine --set MODE=on --set TARGET=fixture/app --dry-run

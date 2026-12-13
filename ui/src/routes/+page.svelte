@@ -46,12 +46,12 @@
 </script>
 
 <svelte:head>
-  <title>UDS Kill-switch</title>
+  <title>UDS Quarantine</title>
   <meta name="description" content="NetworkPolicy quarantine for UDS application packages" />
 </svelte:head>
 
 <main class="mx-auto max-w-6xl px-5 py-10 sm:px-8">
-  <h1 class="text-3xl font-semibold tracking-tight">UDS Kill-switch</h1>
+  <h1 class="text-3xl font-semibold tracking-tight">UDS Quarantine</h1>
   <p class="mt-2 text-sm text-slate-300">Quarantine restricts fresh network transports. Existing mesh tunnels can carry new HTTP requests after policies are applied.</p>
 
   {#if loadError}

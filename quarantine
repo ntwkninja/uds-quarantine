@@ -2,8 +2,8 @@
 set -euo pipefail
 
 if [[ $# != 2 || ! "$1" =~ ^(on|off)$ || ! "$2" =~ ^[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9.-]*$ ]]; then
-  printf '%s\n' 'Usage: ./killswitch on|off namespace/package' >&2
+  printf '%s\n' 'Usage: ./quarantine on|off namespace/package' >&2
   exit 2
 fi
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
-exec uds run killswitch --set "MODE=$1" --set "TARGET=$2"
+exec uds run quarantine --set "MODE=$1" --set "TARGET=$2"

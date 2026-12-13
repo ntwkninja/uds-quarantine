@@ -26,7 +26,7 @@ import (
 
 var (
 	Packages    = schema.GroupVersionResource{Group: "uds.dev", Version: "v1alpha1", Resource: "packages"}
-	Quarantines = schema.GroupVersionResource{Group: "killswitch.uds.dev", Version: "v1alpha1", Resource: "quarantines"}
+	Quarantines = schema.GroupVersionResource{Group: "quarantine.uds.dev", Version: "v1alpha1", Resource: "quarantines"}
 	ErrTarget   = errors.New("package is missing, ineligible, or its identity changed")
 	ErrConflict = errors.New("quarantine belongs to a previous package identity")
 	ErrRevision = errors.New("quarantine changed since it was loaded")

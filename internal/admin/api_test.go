@@ -16,7 +16,7 @@ import (
 	"github.com/coreos/go-oidc/v3/oidc"
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
-	"github.com/slaskawi/uds-killswitch/internal/quarantine"
+	"github.com/slaskawi/uds-quarantine/internal/quarantine"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -26,9 +26,9 @@ import (
 )
 
 func TestAdminBoundary(t *testing.T) {
-	const origin = "https://killswitch.admin.uds.dev"
+	const origin = "https://quarantine.admin.uds.dev"
 	const issuer = "https://sso.uds.dev/realms/uds"
-	const audience = "uds-killswitch"
+	const audience = "uds-quarantine"
 	const body = `{"namespaceUID":"ns-uid","packageUID":"pkg-uid","quarantine":true,"revision":{"uid":"","generation":0},"reason":"Test alert"}`
 	validReason := strings.Repeat("🟢", 256)
 	escapedReason := strings.Repeat(`\ud83d\udfe2`, 256)
@@ -39,7 +39,7 @@ func TestAdminBoundary(t *testing.T) {
 	}}
 	store := &quarantine.Store{
 		Kube:    kubefake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fixture", UID: "ns-uid"}}),
-		Dynamic: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), pkg), Namespace: "uds-killswitch",
+		Dynamic: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), pkg), Namespace: "uds-quarantine",
 		Eligible: map[string]string{"fixture": "app"},
 	}
 	parsedOrigin, err := url.Parse(origin)

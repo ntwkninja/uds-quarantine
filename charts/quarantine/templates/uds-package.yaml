@@ -1,52 +1,52 @@
 apiVersion: uds.dev/v1alpha1
 kind: Package
 metadata:
-  name: uds-killswitch
+  name: uds-quarantine
   namespace: {{ .Release.Namespace }}
 spec:
   caBundle:
     configMap:
-      name: uds-killswitch-ca
+      name: uds-quarantine-ca
       key: ca-bundle.pem
   network:
     allow:
       - direction: Egress
         selector:
-          app: uds-killswitch
+          app: uds-quarantine
         remoteGenerated: KubeAPI
         port: {{ .Values.kubeAPIPort }}
         description: Kubernetes API access
       {{- if .Values.admin.enabled }}
       - direction: Egress
         selector:
-          app: uds-killswitch
+          app: uds-quarantine
         remoteNamespace: istio-tenant-gateway
         remoteSelector:
           app: tenant-ingressgateway
         port: 443
         description: Fetch Keycloak signing keys via HTTPS
     expose:
-      - service: uds-killswitch
+      - service: uds-quarantine
         selector:
-          app: uds-killswitch
+          app: uds-quarantine
         gateway: admin
         host: {{ .Values.admin.host | quote }}
         port: 8080
   sso:
-    - name: UDS Kill-switch
-      clientId: uds-killswitch
+    - name: UDS Quarantine
+      clientId: uds-quarantine
       fullScopeAllowed: false
       enableAuthserviceSelector:
-        app: uds-killswitch
+        app: uds-quarantine
       redirectUris:
-        - {{ printf "%s/auth" (include "killswitch.origin" .) | quote }}
+        - {{ printf "%s/auth" (include "quarantine.origin" .) | quote }}
       webOrigins:
-        - {{ include "killswitch.origin" . | quote }}
+        - {{ include "quarantine.origin" . | quote }}
       groups:
         anyOf:
           - /UDS Core/Admin
       protocolMappers:
-        - name: uds-killswitch-groups
+        - name: uds-quarantine-groups
           protocol: openid-connect
           protocolMapper: oidc-group-membership-mapper
           config:

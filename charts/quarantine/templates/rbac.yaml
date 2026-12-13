@@ -1,34 +1,34 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: uds-killswitch
+  name: uds-quarantine
   namespace: {{ .Release.Namespace }}
 rules:
-  - apiGroups: ["killswitch.uds.dev"]
+  - apiGroups: ["quarantine.uds.dev"]
     resources: ["quarantines"]
     verbs: ["get", "list", "watch", "create", "update"]
-  - apiGroups: ["killswitch.uds.dev"]
+  - apiGroups: ["quarantine.uds.dev"]
     resources: ["quarantines/status"]
     verbs: ["update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: uds-killswitch
+  name: uds-quarantine
   namespace: {{ .Release.Namespace }}
 subjects:
   - kind: ServiceAccount
-    name: uds-killswitch
+    name: uds-quarantine
     namespace: {{ .Release.Namespace }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: uds-killswitch
+  name: uds-quarantine
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: uds-killswitch
+  name: uds-quarantine
 rules:
   - apiGroups: [""]
     resources: ["namespaces"]
@@ -44,7 +44,7 @@ rules:
     verbs: ["get", "list", "watch", "create", "update"]
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
-    resourceNames: ["uds-killswitch-deny"]
+    resourceNames: ["uds-quarantine-deny"]
     verbs: ["delete"]
   - apiGroups: ["uds.dev"]
     resources: ["packages"]
@@ -53,21 +53,21 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: uds-killswitch
+  name: uds-quarantine
 subjects:
   - kind: ServiceAccount
-    name: uds-killswitch
+    name: uds-quarantine
     namespace: {{ .Release.Namespace }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: uds-killswitch
+  name: uds-quarantine
 {{- if .Values.falco.enabled }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: uds-killswitch-falco
+  name: uds-quarantine-falco
   namespace: {{ .Values.falco.namespace }}
 rules:
   - apiGroups: [""]
@@ -88,14 +88,14 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: uds-killswitch-falco
+  name: uds-quarantine-falco
   namespace: {{ .Values.falco.namespace }}
 subjects:
   - kind: ServiceAccount
-    name: uds-killswitch
+    name: uds-quarantine
     namespace: {{ .Release.Namespace }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: uds-killswitch-falco
+  name: uds-quarantine-falco
 {{- end }}

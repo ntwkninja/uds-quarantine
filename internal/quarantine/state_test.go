@@ -29,7 +29,7 @@ func testStore(t *testing.T, objects ...runtime.Object) (*Store, Target) {
 	objects = append(objects, ns)
 	return &Store{
 		Kube:    kubefake.NewSimpleClientset(objects...),
-		Dynamic: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), pkg), Namespace: "uds-killswitch",
+		Dynamic: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), pkg), Namespace: "uds-quarantine",
 		Eligible: map[string]string{"fixture": "app"},
 	}, Target{Namespace: "fixture", Package: "app", PackageUID: "package-uid", NamespaceUID: "namespace-uid"}
 }
@@ -228,12 +228,12 @@ func TestActivationContinuesAfterPolicyFailure(t *testing.T) {
 }
 
 func TestProtectedTargets(t *testing.T) {
-	for _, target := range []string{"falco/falco", "monitoring/monitoring", "istio-admin-gateway/test", "uds-killswitch/test", "uds-crds/test", "fixture/*"} {
-		if _, err := ParseEligible([]string{target}, "uds-killswitch"); err == nil {
+	for _, target := range []string{"falco/falco", "monitoring/monitoring", "istio-admin-gateway/test", "uds-quarantine/test", "uds-crds/test", "fixture/*"} {
+		if _, err := ParseEligible([]string{target}, "uds-quarantine"); err == nil {
 			t.Errorf("allowed %s", target)
 		}
 	}
-	if _, err := ParseEligible([]string{"uds-example/app", "istio-example/app"}, "uds-killswitch"); err != nil {
+	if _, err := ParseEligible([]string{"uds-example/app", "istio-example/app"}, "uds-quarantine"); err != nil {
 		t.Fatalf("ordinary application namespace prefixes must remain eligible: %v", err)
 	}
 }

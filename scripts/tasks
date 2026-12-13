@@ -4,14 +4,14 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 version=${VERSION:-0.1.0}
 arch=${ARCH:-}
-image=${IMAGE:-localhost/uds-killswitch:$version}
+image=${IMAGE:-localhost/uds-quarantine:$version}
 
 build_image() {
   arch=${arch:-$(go env GOARCH)}
   npm --prefix ui ci --no-audit --no-fund
   npm --prefix ui run build
   mkdir -p dist
-  CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags '-s -w' -o dist/killswitch ./cmd/killswitch
+  CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags '-s -w' -o dist/quarantine ./cmd/quarantine
   docker build --platform="linux/$arch" --build-arg "VERSION=$version" --tag "$image" .
 }
 
@@ -23,8 +23,8 @@ build_package() (
   trap 'rm -rf -- "$staging_dir"' EXIT
   mkdir -p "$output"
   cp -R charts docs README.md zarf.yaml "$staging_dir/"
-  IMAGE="$image" uds zarf tools yq -i '.image = strenv(IMAGE)' "$staging_dir/charts/killswitch/values.yaml"
-  VERSION="$version" uds zarf tools yq -i '.version = strenv(VERSION) | .appVersion = strenv(VERSION)' "$staging_dir/charts/killswitch/Chart.yaml"
+  IMAGE="$image" uds zarf tools yq -i '.image = strenv(IMAGE)' "$staging_dir/charts/quarantine/values.yaml"
+  VERSION="$version" uds zarf tools yq -i '.version = strenv(VERSION) | .appVersion = strenv(VERSION)' "$staging_dir/charts/quarantine/Chart.yaml"
   IMAGE="$image" VERSION="$version" uds zarf tools yq -i '.metadata.version = strenv(VERSION) | .components[0].images[0].name = strenv(IMAGE)' "$staging_dir/zarf.yaml"
   export DOCKER_HOST=${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}')}
   uds zarf package create "$staging_dir" --architecture "$arch" --confirm --output "$output" \
@@ -35,28 +35,28 @@ build_package() (
 
 request() {
   local mode=${MODE:-} target=${TARGET:-}
-  local origin=${KILLSWITCH_URL:-} reason=${KILLSWITCH_REASON:-}
+  local origin=${QUARANTINE_URL:-} reason=${QUARANTINE_REASON:-}
   local desired state payload status
   if [[ ! "$mode" =~ ^(on|off)$ || ! "$target" =~ ^[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9.-]*$ ]]; then
     printf '%s\n' 'Set MODE=on|off and TARGET=namespace/package.' >&2
     exit 2
   fi
   if [[ ! "$origin" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?$ || -z "$reason" ]]; then
-    printf '%s\n' 'Set KILLSWITCH_URL to the HTTPS admin origin and KILLSWITCH_REASON to a reason.' >&2
+    printf '%s\n' 'Set QUARANTINE_URL to the HTTPS admin origin and QUARANTINE_REASON to a reason.' >&2
     exit 2
   fi
   local headers=(-H "Origin: $origin" -H 'Content-Type: application/json')
   local credentials=()
-  if [[ -n ${KILLSWITCH_TOKEN:-} && "$KILLSWITCH_TOKEN" =~ ^[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+$ ]]; then
+  if [[ -n ${QUARANTINE_TOKEN:-} && "$QUARANTINE_TOKEN" =~ ^[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+$ ]]; then
     credentials=(-H @-)
-  elif [[ -n ${KILLSWITCH_COOKIE_JAR:-} && -f "$KILLSWITCH_COOKIE_JAR" ]]; then
-    credentials=(--cookie "$KILLSWITCH_COOKIE_JAR")
+  elif [[ -n ${QUARANTINE_COOKIE_JAR:-} && -f "$QUARANTINE_COOKIE_JAR" ]]; then
+    credentials=(--cookie "$QUARANTINE_COOKIE_JAR")
   else
-    printf '%s\n' 'Set KILLSWITCH_TOKEN or KILLSWITCH_COOKIE_JAR.' >&2
+    printf '%s\n' 'Set QUARANTINE_TOKEN or QUARANTINE_COOKIE_JAR.' >&2
     exit 2
   fi
   local curl_options=(--disable --silent --show-error --fail-with-body --max-time 25 --proto '=https')
-  state=$(printf 'Authorization: Bearer %s\n' "${KILLSWITCH_TOKEN:-}" |
+  state=$(printf 'Authorization: Bearer %s\n' "${QUARANTINE_TOKEN:-}" |
     curl "${curl_options[@]}" "${credentials[@]}" -- "$origin/api/packages")
   desired=false
   if [[ "$mode" == on ]]; then desired=true; fi
@@ -66,7 +66,7 @@ request() {
       if length != 1 then error("package is absent from the admin API") else .[0] end |
       {namespaceUID, packageUID, revision, quarantine: $quarantine, reason: $reason}
     ' <<< "$state")
-  status=$(printf 'Authorization: Bearer %s\n' "${KILLSWITCH_TOKEN:-}" |
+  status=$(printf 'Authorization: Bearer %s\n' "${QUARANTINE_TOKEN:-}" |
     curl "${curl_options[@]}" "${headers[@]}" "${credentials[@]}" --request PUT --data "$payload" \
       --write-out '%{http_code}' -- "$origin/api/packages/$target")
   if [[ "$status" != 202 ]]; then
@@ -101,14 +101,14 @@ demo() {
   jq -n --arg domain "$domain" --argjson enabled "$enabled" \
     --argjson packages "${DEMO_ELIGIBLE_PACKAGES:-[]}" \
     '{admin: {domain: $domain, enabled: $enabled}, eligiblePackages: $packages}' > "$values_file"
-  uds zarf package deploy "dist/zarf-package-uds-killswitch-$arch-$version.tar.zst" --confirm --values "$values_file"
-  kubectl --context "$context" -n uds-killswitch rollout status deployment/uds-killswitch --timeout=120s
+  uds zarf package deploy "dist/zarf-package-uds-quarantine-$arch-$version.tar.zst" --confirm --values "$values_file"
+  kubectl --context "$context" -n uds-quarantine rollout status deployment/uds-quarantine --timeout=120s
   if [[ "$enabled" == true ]]; then
     local generation
-    generation=$(kubectl --context "$context" -n uds-killswitch get package uds-killswitch -o jsonpath='{.metadata.generation}')
-    kubectl --context "$context" -n uds-killswitch wait package/uds-killswitch \
+    generation=$(kubectl --context "$context" -n uds-quarantine get package uds-quarantine -o jsonpath='{.metadata.generation}')
+    kubectl --context "$context" -n uds-quarantine wait package/uds-quarantine \
       --for="jsonpath={.status.observedGeneration}=$generation" --for='jsonpath={.status.phase}=Ready' --timeout=120s
-    kubectl --context "$context" -n uds-killswitch get package uds-killswitch -o json |
+    kubectl --context "$context" -n uds-quarantine get package uds-quarantine -o json |
       jq -er '.status.endpoints[] | "https://" + .'
   fi
 }
@@ -129,12 +129,12 @@ case ${1:-} in
   build-package) build_package ;;
   publish-image)
     build_image
-    ephemeral="ttl.sh/uds-killswitch-$(uuidgen | tr '[:upper:]' '[:lower:]'):24h"
+    ephemeral="ttl.sh/uds-quarantine-$(uuidgen | tr '[:upper:]' '[:lower:]'):24h"
     docker tag "$image" "$ephemeral"
     docker push "$ephemeral"
     printf '%s\n' "$ephemeral"
     ;;
   demo) demo ;;
-  killswitch) request ;;
+  quarantine) request ;;
   *) exit 2 ;;
 esac

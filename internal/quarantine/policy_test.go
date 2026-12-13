@@ -22,7 +22,7 @@ func TestAdmissionProbes(t *testing.T) {
 	}{
 		{
 			name: "both policies applied", locked: true, mutate: true, wantOK: true,
-			deniedBy: "ValidatingAdmissionPolicy 'uds-killswitch-deny-allows' with binding 'uds-killswitch-deny-allows' denied request: quarantine requires suspended NetworkPolicy allows",
+			deniedBy: "ValidatingAdmissionPolicy 'uds-quarantine-deny-allows' with binding 'uds-quarantine-deny-allows' denied request: quarantine requires suspended NetworkPolicy allows",
 		},
 		{name: "other admission rejection", locked: true, mutate: true, deniedBy: "another admission policy denied the request"},
 		{name: "mutation not applied", locked: true},

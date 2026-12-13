@@ -41,27 +41,27 @@ jobs:
       - name: Build release assets
         run: |
           [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
-          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          repository="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/uds-quarantine"
           mkdir -p release
           for arch in amd64 arm64; do
             image="$repository:$VERSION-$arch"
             ARCH="$arch" IMAGE="$image" uds run build-image --set "VERSION=$VERSION" --no-progress
             ARCH="$arch" IMAGE="$image" ./scripts/tasks build-package
-            artifact="dist/zarf-package-uds-killswitch-$arch-$VERSION.tar.zst"
+            artifact="dist/zarf-package-uds-quarantine-$arch-$VERSION.tar.zst"
             uds zarf package inspect definition "$artifact"
             docker save --platform "linux/$arch" --output "release/$arch.tar" "$image"
             mv "$artifact" release/
           done
-          cp -R charts/killswitch release/
+          cp -R charts/quarantine release/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-assets
           path: |
             release/amd64.tar
             release/arm64.tar
-            release/killswitch/
-            release/zarf-package-uds-killswitch-amd64-${{ env.VERSION }}.tar.zst
-            release/zarf-package-uds-killswitch-arm64-${{ env.VERSION }}.tar.zst
+            release/quarantine/
+            release/zarf-package-uds-quarantine-amd64-${{ env.VERSION }}.tar.zst
+            release/zarf-package-uds-quarantine-arm64-${{ env.VERSION }}.tar.zst
           if-no-files-found: error
           retention-days: 7
 
@@ -84,7 +84,7 @@ jobs:
         run: |
           for arch in amd64 arm64; do
             docker load --input "release/$arch.tar"
-            test -f "release/zarf-package-uds-killswitch-$arch-$VERSION.tar.zst"
+            test -f "release/zarf-package-uds-quarantine-$arch-$VERSION.tar.zst"
           done
       - name: Reserve the version before uploading any bytes
         env:
@@ -96,8 +96,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
           owner="${GITHUB_REPOSITORY_OWNER,,}"
+          repository="ghcr.io/$owner/uds-quarantine"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           for arch in amd64 arm64; do
             docker push "$repository:$VERSION-$arch"
@@ -105,11 +105,11 @@ jobs:
           docker buildx imagetools create --tag "$repository:$VERSION" --metadata-file release/index.json \
             "$repository:$VERSION-amd64" "$repository:$VERSION-arm64"
           digest=$(jq -er '."containerimage.descriptor".digest | select(test("^sha256:[a-f0-9]{64}$"))' release/index.json)
-          IMAGE="$repository@$digest" uds zarf tools yq -i '.image = strenv(IMAGE)' release/killswitch/values.yaml
-          uds zarf tools helm package release/killswitch --version "$VERSION" --app-version "$VERSION" --destination release
-          uds zarf tools helm push "release/uds-killswitch-$VERSION.tgz" "oci://ghcr.io/$owner/charts"
+          IMAGE="$repository@$digest" uds zarf tools yq -i '.image = strenv(IMAGE)' release/quarantine/values.yaml
+          uds zarf tools helm package release/quarantine --version "$VERSION" --app-version "$VERSION" --destination release
+          uds zarf tools helm push "release/uds-quarantine-$VERSION.tgz" "oci://ghcr.io/$owner/charts"
           for arch in amd64 arm64; do
-            uds zarf package publish "release/zarf-package-uds-killswitch-$arch-$VERSION.tar.zst" \
+            uds zarf package publish "release/zarf-package-uds-quarantine-$arch-$VERSION.tar.zst" \
               "oci://ghcr.io/$owner/packages" --tag "$VERSION-$arch"
           done
       - name: Create GitHub release
@@ -117,4 +117,4 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
-            "release/uds-killswitch-$VERSION.tgz" release/zarf-package-uds-killswitch-*.tar.zst
+            "release/uds-quarantine-$VERSION.tgz" release/zarf-package-uds-quarantine-*.tar.zst

@@ -16,13 +16,13 @@ import (
 )
 
 const (
-	NamespaceUIDAnnotation = "killswitch.uds.dev/namespace-uid"
-	Marker                 = "killswitch.uds.dev/quarantine"
-	SelectorKey            = "killswitch.uds.dev/suspended"
-	GuardName              = "uds-killswitch-deny"
-	probePrefix            = "uds-killswitch-probe-"
-	probeName              = "uds-killswitch-validation-probe"
-	probeDenial            = "ValidatingAdmissionPolicy 'uds-killswitch-deny-allows' with binding 'uds-killswitch-deny-allows' denied request: quarantine requires suspended NetworkPolicy allows"
+	NamespaceUIDAnnotation = "quarantine.uds.dev/namespace-uid"
+	Marker                 = "quarantine.uds.dev/quarantine"
+	SelectorKey            = "quarantine.uds.dev/suspended"
+	GuardName              = "uds-quarantine-deny"
+	probePrefix            = "uds-quarantine-probe-"
+	probeName              = "uds-quarantine-validation-probe"
+	probeDenial            = "ValidatingAdmissionPolicy 'uds-quarantine-deny-allows' with binding 'uds-quarantine-deny-allows' denied request: quarantine requires suspended NetworkPolicy allows"
 )
 
 var errAdmissionPending = errors.New("waiting for admission policy to observe the namespace")

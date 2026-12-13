@@ -1,7 +1,7 @@
 **
 !Dockerfile
 !dist
-!dist/killswitch
+!dist/quarantine
 !ui
 !ui/build
 !ui/build/**

@@ -1,5 +1,5 @@
 {
-  "name": "uds-killswitch-ui",
+  "name": "uds-quarantine-ui",
   "private": true,
   "type": "module",
   "scripts": {

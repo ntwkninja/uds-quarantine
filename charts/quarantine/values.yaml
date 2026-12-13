@@ -1,4 +1,4 @@
-image: uds-killswitch:0.1.0
+image: uds-quarantine:0.1.0
 
 # Empty discovers applications. Set exact namespace/package entries to narrow the scope.
 eligiblePackages: []
@@ -8,11 +8,11 @@ kubeAPIPort: 6443
 
 admin:
   enabled: true
-  host: killswitch
+  host: quarantine
   domain: uds.dev
   realm: uds
   tokenHeader: Authorization
-  caConfigMap: uds-killswitch-ca
+  caConfigMap: uds-quarantine-ca
   issuerDialAddress: tenant-ingressgateway.istio-tenant-gateway.svc:443
 
 falco:

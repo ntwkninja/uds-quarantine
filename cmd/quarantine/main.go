@@ -14,9 +14,9 @@ import (
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
-	"github.com/slaskawi/uds-killswitch/internal/admin"
-	"github.com/slaskawi/uds-killswitch/internal/falco"
-	"github.com/slaskawi/uds-killswitch/internal/quarantine"
+	"github.com/slaskawi/uds-quarantine/internal/admin"
+	"github.com/slaskawi/uds-quarantine/internal/falco"
+	"github.com/slaskawi/uds-quarantine/internal/quarantine"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -50,7 +50,7 @@ func httpsURL(value string) (*url.URL, error) {
 func run(ctx context.Context, args []string) error {
 	setup := len(args) == 1 && args[0] == "setup-falco"
 	if len(args) != 0 && !setup {
-		return errors.New("usage: killswitch [setup-falco]")
+		return errors.New("usage: quarantine [setup-falco]")
 	}
 	cfg, err := rest.InClusterConfig()
 	if setup {
@@ -88,7 +88,7 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("OIDC_ISSUER: %w", err)
 	}
-	audience := get("OIDC_CLIENT_ID", "uds-killswitch")
+	audience := get("OIDC_CLIENT_ID", "uds-quarantine")
 	keys := admin.NewKeySet(issuer.String()+"/protocol/openid-connect/certs", os.Getenv("OIDC_CA_FILE"), os.Getenv("OIDC_DIAL_ADDRESS"))
 	verifier := oidc.NewVerifier(issuer.String(), keys, &oidc.Config{
 		ClientID: audience, SupportedSigningAlgs: []string{oidc.RS256},
@@ -149,7 +149,7 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	if err := run(ctx, os.Args[1:]); err != nil && !errors.Is(err, context.Canceled) {
-		slog.Error("kill-switch failed", "error", err)
+		slog.Error("quarantine failed", "error", err)
 		os.Exit(1)
 	}
 }

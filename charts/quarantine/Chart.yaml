@@ -1,5 +1,5 @@
 apiVersion: v2
-name: uds-killswitch
+name: uds-quarantine
 description: NetworkPolicy quarantine for UDS application packages
 type: application
 version: 0.1.0
