@@ -8,6 +8,7 @@ attachments:
   readme: README.md
   architecture: docs/architecture.md
   operations: docs/operations.md
+  security-audit: docs/security-audit.md
 values:
   files: [charts/killswitch/values.yaml]
 components:
@@ -25,5 +26,7 @@ components:
             targetPath: .admin
           - sourcePath: .eligiblePackages
             targetPath: .eligiblePackages
+          - sourcePath: .kubeAPIPort
+            targetPath: .kubeAPIPort
           - sourcePath: .falco
             targetPath: .falco
