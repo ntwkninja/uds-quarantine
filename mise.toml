@@ -1,0 +1,15 @@
+min_version = "2026.12.2"
+
+[tools]
+go = "1.27.5"
+node = "26.13.0"
+"aqua:defenseunicorns/uds-cli" = "0.43.0"
+golangci-lint = "2.15.0"
+helm = "3.22.1"
+kubectl = "1.37.2"
+jq = "1.8.2"
+actionlint = "1.7.12"
+gh = "2.103.3"
+
+[env]
+GOTOOLCHAIN = "local"

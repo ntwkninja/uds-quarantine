@@ -6,12 +6,23 @@ Quarantine suspends a discovered UDS application package's namespace NetworkPoli
 
 ## Run
 
-Kubernetes 1.36 or later with both stable `admissionregistration.k8s.io/v1` admission policy APIs, a working NetworkPolicy provider, and initialized UDS Core are required. The live test uses Kubernetes v1.37.2+k3s1 and UDS Core v1.16.0. The demo uses UDS CLI 0.43, Docker, the Go 1.27.5 toolchain, Node 26, `kubectl`, and `jq`.
+Kubernetes 1.36 or later with both stable `admissionregistration.k8s.io/v1` admission policy APIs, a working NetworkPolicy provider, and initialized UDS Core are required. The live test uses Kubernetes v1.37.2+k3s1 and UDS Core v1.16.0.
+
+Development requires mise 2026.12.2 or later. [`mise.toml`](mise.toml) pins Go, Node.js (with npm), the UDS CLI, golangci-lint, Helm, kubectl, jq, actionlint, and the GitHub CLI. Image builds, local packaging, and the demo also need the host Docker CLI and a running daemon.
+
+Install mise using the [installation guide](https://mise.jdx.dev/installing-mise.html). From the repository root, install the tools and list the Maru tasks.
+
+```sh
+mise install
+mise exec -- uds run --list
+```
+
+In a [mise-activated shell](https://mise.jdx.dev/shell-setup.html), run the same commands without the `mise exec --` prefix. Maru (`uds run`) remains the project task runner.
 
 Install with a domain that matches UDS Core. Application packages are discovered automatically. Set `DEMO_ELIGIBLE_PACKAGES` to an array of namespace/name pairs to narrow the scope.
 
 ```sh
-uds run demo --set KUBE_CONTEXT=k3d-uds
+mise exec -- uds run demo --set KUBE_CONTEXT=k3d-uds
 ```
 
 Open the Admin Gateway URL printed by the task, sign in with `/UDS Core/Admin`, and choose **Quarantine** or **Unquarantine**. Enter a reason and check the package status.
@@ -21,9 +32,9 @@ The wrapper accepts an authenticated session cookie jar or a signed bearer token
 ```sh
 export QUARANTINE_URL=https://quarantine.admin.uds.dev
 export QUARANTINE_REASON='Investigating a runtime alert'
-./quarantine on example/example
-QUARANTINE_REASON='Incident reviewed' ./quarantine off example/example
-uds run quarantine --set MODE=on --set TARGET=example/example
+mise exec -- ./quarantine on example/example
+QUARANTINE_REASON='Incident reviewed' mise exec -- ./quarantine off example/example
+mise exec -- uds run quarantine --set MODE=on --set TARGET=example/example
 ```
 
 Set `QUARANTINE_COOKIE_JAR` to the path of a protected curl-compatible cookie jar for the Admin Gateway session, or supply `QUARANTINE_TOKEN` through the environment. The command waits for HTTP 202. Policy reconciliation continues asynchronously. Requests pin the observed incident revision. If another decision changed it, reload before submitting again.
@@ -33,10 +44,10 @@ Set `QUARANTINE_COOKIE_JAR` to the path of a protected curl-compatible cookie ja
 ## Build and check
 
 ```sh
-uds run lint
-uds run build-image
-./scripts/tasks build-package
-helm lint charts/quarantine --kube-version 1.37.2
+mise exec -- uds run lint
+mise exec -- uds run build-image
+mise exec -- ./scripts/tasks build-package
+mise exec -- helm lint charts/quarantine --kube-version 1.37.2
 ```
 
 `uds run publish-image` pushes a separately tagged 24-hour test image to ttl.sh. After the repository is uploaded and Actions is enabled, `uds run release --set REF=main --set VERSION=0.1.0` dispatches the release workflow. The workflow tests the change, builds Linux amd64 and arm64 assets, and publishes versioned images, Helm and Zarf packages, and a GitHub Release. Publication reserves the version tag first. A failed partial publication keeps that version reserved.
@@ -59,11 +70,12 @@ Live checks ran on 2026-12-13 in single-node arm64 `k3d-uds` with Kubernetes v1.
 | Unit | Protected discovery and state | Covered system and Core-owned namespace exclusions, tenant-editable Package labels, optional narrowing, stale target and incident revisions, lock cancellation, conflict retry, admission probes, partial policy failures and scoped restoration. [Go tests](internal/quarantine) |
 | Unit | Admin API and UI | Covered signed-token and group checks, Host and Origin checks, invalid inputs, stale decisions, TLS CA/key rotation, slow polling, request identity and Unicode reason length. [Admin tests](internal/admin) · [UI tests](ui/src/lib/api.test.ts) |
 | Unit | Falco config, freshness and identity | Covered rule and priority filters, stale or future CRI timestamps, wrong pod and container identity, ambiguous prefixes and transient retry within the freshness window. [Falco tests](internal/falco/falco_test.go) |
-| Build and static | Tooling and package | Go format, vet, lint and race tests passed, along with Svelte diagnostics, four UI tests, static build, Helm lint and render, server dry-run and actionlint. Both Linux image architectures and Zarf packages built locally. The four packaged documentation attachments matched their source files. |
+| Build and static | Tooling and package | Full Maru lint passed in an earlier isolated run with four tools linked at the same pins. It covered Go format, vet, lint and race tests, Svelte diagnostics, four UI tests and static build. Helm lint and render, server dry-run and actionlint also passed. Both Linux image architectures and Zarf packages built locally. The four packaged documentation attachments matched their source files. |
+| Build and static | Clean mise bootstrap | Mise 2026.12.2 installed all nine pinned tools in a fresh store with default verification and no manual links. Mise-selected version checks, actionlint, Helm lint and render, Zarf lint, and Maru task checks passed. |
 | Live | Demo rollout | Two successive demos rolled out distinct images and pods. The selected kube context stayed the same. |
 | Earlier live smoke | CLI dependency | With Go absent from `PATH`, the CLI reached the Admin Gateway and received 401 with an invalid credential. |
 | Static | Maru tasks | Task listing and quarantine/release dry-runs passed. |
 
-Packet tests used in-cluster fixture paths. External Internet egress and Tenant Gateway ingress were outside their scope. Standalone TCP keep-alive probes, HTTP keep-alive reuse, WebSockets, long-running downloads or streams, UDP, SCTP, host-network traffic, multi-node clusters, and other providers were untested. Authenticated CLI mutation, amd64 runtime and release publication were also untested. Kubernetes host, loopback and protocol limitations still apply.
+Packet tests used in-cluster fixture paths. External Internet egress and Tenant Gateway ingress were outside their scope. Standalone TCP keep-alive probes, HTTP keep-alive reuse, WebSockets, long-running downloads or streams, UDP, SCTP, host-network traffic, multi-node clusters, and other providers were untested. Authenticated CLI mutation, amd64 runtime, hosted GitHub Actions execution, and release publication were also untested. Kubernetes host, loopback and protocol limitations still apply.
 
 [Architecture and security](docs/architecture.md) · [Configuration and operations](docs/operations.md)
